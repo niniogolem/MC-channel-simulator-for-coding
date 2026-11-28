@@ -2,8 +2,9 @@
 
 Wireless channel simulation platform and Monte Carlo bit-channel reliability designer for **Polar codes** (where optimal frozen bit-channel selection depends on the underlying channel). Built on **TensorFlow** and **NVIDIA Sionna**, the software is available in two versions:
 
-- **Desktop GUI (`gui.py`):** Full PyQt6 graphical interface (in Spanish) for configuring parameters, running Monte Carlo designs, simulating BER curves and exporting CSV datasets without editing code.
-- **Jupyter Notebook (`main.ipynb`):** Interactive step-by-step notebook version (with Google Colab support) for research, prototyping, and custom experiments.
+- **Desktop GUI (`polar_sim_gui.py`):** Full PyQt6 graphical interface (in Spanish) for configuring parameters, running Monte Carlo designs, simulating BER/BLER curves and exporting self-documenting CSV datasets without editing code.
+- **Jupyter Lab Notebook (`polar_sim_lab.ipynb`):** Interactive step-by-step notebook version (with Google Colab support) for research, prototyping, and custom experiments.
+- **Offline Bit-Channel Analyzer (`polar_bit_analysis.py` / `polar_bit_analysis_gui.py`):** CLI and PyQt6 GUI tools that compare multiple `BER_bits` designs against 3GPP Polarization Weight, render 4 multi-panel polarization/consensus figures, and export per-graphic CSV datasets.
 
 ---
 
@@ -16,32 +17,33 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
   - **Rice** — Multipath fading with LOS component ($K$-factor)
   - **Lognormal** — Slow shadowing ($\sigma$)
   - **Suzuki** — Composite Rayleigh × Lognormal (fast + slow fading)
-  - **Nakagami-$m$** — Generalized fading ($m \ge 0.5$, XLA-native Marsaglia–Tsang sampler)
+  - **Nakagami-$m$** — Generalized fading ($m \ge 0.5$)
   - **Shadowed-Rician** — Satellite LMS / 5G NTN model (Nakagami-$m$ shadowed LOS + Rayleigh NLOS)
   - **Impulsive** — Bernoulli–Gaussian impulsive noise mixture (normalized to total noise power $N_0$)
-- **Coherence block control:** Configurable sub-block fading (default `N // 16`) or one-click **flat fading (`bloq_coher = N`)** across the entire codeword.
-- **Equalizers:** `MMSE`, `ZF`, and `no_eq` (automatically restricted to non-fading channels).
+- **Coherence block control:** Configurable sub-block fading in symbols (default `max(1, (N // bitsxsimb) // 16)`) or one-click **flat fading (`bloq_coher = N // bitsxsimb`)** across the entire codeword.
+- **Equalizers & Imperfect CSI:** `MMSE` (Wiener/LMMSE shrinkage removing LS amplitude bias under imperfect CSI $\sigma_e^2 > 0$), `ZF`, and `no_eq`.
+- **Impulsive Demapping:** Exact Bernoulli–Gaussian two-component mixture APP demapper (`mixture`) and mismatched Gaussian demapper (`gaussian`) for comparison.
 - **Modulation & coding:** BPSK, QPSK, and 16-QAM; codeword lengths $N \in [32, 8192]$; standard predefined code rates (`1/8` to `7/8`); configurable LLR clipping and SCL list size (`1` to `32`).
 
-### Monte Carlo Polar Design & BER Evaluation
-- **Automatic Design SNR (`⚡ Auto` in GUI):** Estimates the Monte Carlo design $E_b/N_0$ via bit-level Mutual Information bisection across any channel, fading parameters, modulation, equalizer, and code rate.
-- **Crash-safe backups (`.npz`):** Periodically saves progress with explicit bit-channel indexing and full parameter metadata; supports resuming, discarding, or updating GUI parameters directly from an existing backup file.
-- **BER vs. $E_b/N_0$ comparison:** Simulates and plots **Uncoded**, **Polar (SCL)**, **Polar + CRC** (3GPP 5G NR `CRC24A/B/C`, `CRC16`, `CRC11`, `CRC6`), and **5G NR LDPC** curves.
-- **CSV export & import:** Load/save `BER_bits` CSV files and export simulated BER vs. $E_b/N_0$ curves to Excel-compatible UTF-8 CSVs.
-- **Hardware & stability safeguards:** GPU/CPU automatic detection (plus `--cpu` mode), pre-run compute/RAM resource checks recommending scaled-down parameters on CPU-only or low-RAM machines, live RAM monitoring with emergency backup guard, and clean cancellation/shutdown.
+### Monte Carlo Polar Design & BER/BLER Evaluation
+- **Vectorized Genie-Aided SC Engine:** Single-pass $\mathcal{O}(N \log N)$ Monte Carlo construction with deterministic **Polarization Weight** ($\beta = 2^{1/4}$) tie-breaking for zero-error bit-channels (plus legacy per-bit-channel mode in the notebook).
+- **Automatic Design SNR (`⚡ Auto` in GUI / Module 4 in Notebook):** Estimates the Monte Carlo design $E_b/N_0$ via Common-Random-Numbers (CRN) bit-level Mutual Information bisection across any channel, fading parameters, modulation, equalizer, and code rate, with cooperative cancellation in the GUI.
+- **BER/BLER vs. $E_b/N_0$ comparison:** Simulates and plots **Uncoded**, **Polar (SCL)**, **Polar + CRC** (3GPP 5G NR `CRC24A/B/C`, `CRC16`, `CRC11`, `CRC6`), and **5G NR LDPC** curves, with optional **95% Wilson or Clopper–Pearson confidence bands**.
+- **Self-documenting CSV export & import:** Exported `BER_bits` and BER/BLER curve CSVs include `# key: value` simulation metadata headers (and 95% CI bounds when enabled) validated on import.
 
 ---
 
 ## Repository Structure
 
-- `gui.py` — Standalone PyQt6 desktop application
-- `main.ipynb` — Interactive Jupyter Notebook version
-- `frozen_bit_analysis.py` — Offline analysis and visualization of frozen-bit distributions
+- `polar_sim_gui.py` — Standalone PyQt6 desktop simulator & Monte Carlo Polar code designer
+- `polar_sim_lab.ipynb` — Interactive Jupyter Lab notebook version of the simulator
+- `polar_bit_analysis.py` — Offline polarization & frozen-bit selection analyzer CLI (multi-panel plots + per-graphic CSV exports)
+- `polar_bit_analysis_gui.py` — PyQt6 desktop GUI for interactive bit-channel & frozen-bit analysis (multi-tab plots, sortable table, PNG + CSV export)
 - `resources/sionna_env_linux.yml` — Minimal Conda environment for Linux
 - `resources/sionna_env_windows.yml` — Minimal Conda environment for Windows (WSL2)
 - `install_instructions_en.txt` — Step-by-step setup guide (English) for clean Windows + WSL2 machines
-- `install_instructions.txt` — Step-by-step setup guide (Spanish) for clean Windows + WSL2 machines
-- `results_*/` — Saved reference `BER_bits` CSV datasets and comparison plots
+- `install_instructions_es.txt` — Step-by-step setup guide (Spanish) for clean Windows + WSL2 machines
+- `results_*/` — Saved `BER_bits` and `BER_curves` CSV datasets (with simulation metadata headers) and comparison plots
 
 ---
 
@@ -63,15 +65,20 @@ See [`install_instructions_en.txt`](install_instructions_en.txt) (English) or [`
 ### Running the Software
 - **Desktop GUI (GPU if available, otherwise CPU):**
   ```bash
-  python gui.py
+  QT_QPA_PLATFORM=xcb python polar_sim_gui.py
   ```
 - **Desktop GUI forcing CPU mode:**
   ```bash
-  python gui.py --cpu
+  QT_QPA_PLATFORM=xcb python polar_sim_gui.py --cpu
   ```
-- **Jupyter Notebook:**
+- **Jupyter Lab Notebook:**
   ```bash
-  jupyter lab main.ipynb
+  jupyter lab polar_sim_lab.ipynb
+  ```
+- **Offline Bit-Channel & Frozen-Bit Analysis (CLI or GUI):**
+  ```bash
+  python polar_bit_analysis.py --folder results_512
+  QT_QPA_PLATFORM=xcb python polar_bit_analysis_gui.py --folder results_512
   ```
 
 ---

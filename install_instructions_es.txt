@@ -1,8 +1,8 @@
 ===========================================================================
-Guía de Instalación y Configuración — Ejecutar gui.py en Windows (con WSL2)
+Guía de Instalación y Configuración — Ejecutar polar_sim_gui.py en Windows (con WSL2)
 ===========================================================================
 
-Esta guía detalla paso a paso cómo configurar y ejecutar gui.py en una PC
+Esta guía detalla paso a paso cómo configurar y ejecutar polar_sim_gui.py en una PC
 limpia con Microsoft Windows 10/11 que ya cuente con WSL2 (Ubuntu) instalado.
 
 ¿Por qué usar WSL2?
@@ -69,7 +69,7 @@ Opción A — Recomendada (GPU NVIDIA o CPU dentro de WSL2):
 
 Opción B — Instalación ligera solo CPU (sin GPU NVIDIA, descarga más pequeña):
 
-    conda create -n sionna python=3.12 pyqt6 numpy=1.26.4 "pandas>=2.0,<3.0" matplotlib seaborn psutil ipykernel jupyterlab -c conda-forge -y
+    conda create -n sionna python=3.12 pyqt6 numpy=1.26.4 scipy "pandas>=2.0,<3.0" matplotlib seaborn psutil ipykernel jupyterlab -c conda-forge -y
     conda activate sionna
     pip install tensorflow==2.19.1 sionna==1.2.2
 
@@ -93,11 +93,11 @@ cargan correctamente:
 ---------------------------------------------------------------------------
 Desde la carpeta del repositorio con el entorno `sionna` activo:
 
-    python gui.py
+    QT_QPA_PLATFORM=xcb python polar_sim_gui.py
 
 Para forzar ejecución en CPU (incluso si hay una GPU presente):
 
-    python gui.py --cpu
+    QT_QPA_PLATFORM=xcb python polar_sim_gui.py --cpu
 
 
 ---------------------------------------------------------------------------
@@ -108,7 +108,7 @@ Solución de Problemas (Windows / WSL2)
     2. Verifique las librerías del paso 1:
        `sudo apt install -y libxcb-cursor0 libxkbcommon-x11-0 libgl1 libegl1`
     3. Pruebe forzando el backend X11:
-       `QT_QPA_PLATFORM=xcb python gui.py`
+       `QT_QPA_PLATFORM=xcb python polar_sim_gui.py`
 
 - La GPU no es detectada dentro de WSL2:
     1. Ejecute `nvidia-smi` en la terminal de Ubuntu. Si falla, actualice el
@@ -119,6 +119,6 @@ Solución de Problemas (Windows / WSL2)
     carpeta del repositorio:
         python -m venv .venv
         .\.venv\Scripts\Activate.ps1
-        pip install tensorflow==2.19.1 sionna==1.2.2 numpy==1.26.4 "pandas>=2.0,<3.0" matplotlib seaborn PyQt6 psutil ipykernel jupyterlab
-        python gui.py
+        pip install tensorflow==2.19.1 sionna==1.2.2 numpy==1.26.4 scipy "pandas>=2.0,<3.0" matplotlib seaborn PyQt6 psutil ipykernel jupyterlab
+        python polar_sim_gui.py
     Nota: En Windows nativo, TensorFlow 2.19 se ejecuta estrictamente en CPU.

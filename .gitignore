@@ -1,0 +1,9 @@
+.vscode/
+test_env.py
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+sandbox.ipynb
+BER_bits_backup_*.npz
+BER_bits_backup_*.npy
+*.tmp.npz

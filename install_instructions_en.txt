@@ -1,8 +1,8 @@
 ===========================================================================
-Installation & Setup Guide — Running gui.py on Windows (with WSL2)
+Installation & Setup Guide — Running polar_sim_gui.py on Windows (with WSL2)
 ===========================================================================
 
-This guide provides step-by-step instructions to set up and run gui.py on a
+This guide provides step-by-step instructions to set up and run polar_sim_gui.py on a
 clean Microsoft Windows 10/11 PC that already has WSL2 (Ubuntu) installed.
 
 Why use WSL2?
@@ -69,7 +69,7 @@ Option A — Recommended (NVIDIA GPU or CPU inside WSL2):
 
 Option B — Lightweight CPU-only install (no NVIDIA GPU, smaller download):
 
-    conda create -n sionna python=3.12 pyqt6 numpy=1.26.4 "pandas>=2.0,<3.0" matplotlib seaborn psutil ipykernel jupyterlab -c conda-forge -y
+    conda create -n sionna python=3.12 pyqt6 numpy=1.26.4 scipy "pandas>=2.0,<3.0" matplotlib seaborn psutil ipykernel jupyterlab -c conda-forge -y
     conda activate sionna
     pip install tensorflow==2.19.1 sionna==1.2.2
 
@@ -93,11 +93,11 @@ properly:
 ---------------------------------------------------------------------------
 From the repository folder with the `sionna` environment active:
 
-    python gui.py
+    QT_QPA_PLATFORM=xcb python polar_sim_gui.py
 
 To force CPU execution (even if a GPU is present):
 
-    python gui.py --cpu
+    QT_QPA_PLATFORM=xcb python polar_sim_gui.py --cpu
 
 
 ---------------------------------------------------------------------------
@@ -108,7 +108,7 @@ Troubleshooting (Windows / WSL2)
     2. Verify the system libraries from Step 1:
        `sudo apt install -y libxcb-cursor0 libxkbcommon-x11-0 libgl1 libegl1`
     3. Try forcing the X11 backend:
-       `QT_QPA_PLATFORM=xcb python gui.py`
+       `QT_QPA_PLATFORM=xcb python polar_sim_gui.py`
 
 - The GPU is not detected inside WSL2:
     1. Run `nvidia-smi` in the Ubuntu terminal. If it fails, update the
@@ -119,6 +119,6 @@ Troubleshooting (Windows / WSL2)
     repository folder:
         python -m venv .venv
         .\.venv\Scripts\Activate.ps1
-        pip install tensorflow==2.19.1 sionna==1.2.2 numpy==1.26.4 "pandas>=2.0,<3.0" matplotlib seaborn PyQt6 psutil ipykernel jupyterlab
-        python gui.py
+        pip install tensorflow==2.19.1 sionna==1.2.2 numpy==1.26.4 scipy "pandas>=2.0,<3.0" matplotlib seaborn PyQt6 psutil ipykernel jupyterlab
+        python polar_sim_gui.py
     Note: On native Windows, TensorFlow 2.19 runs strictly on CPU.

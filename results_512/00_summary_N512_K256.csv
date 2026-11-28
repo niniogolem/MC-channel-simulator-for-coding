@@ -1,0 +1,22 @@
+﻿# =====================================================================
+# Analysis Metadata - MC Channel Simulator for Polar/LDPC Coding
+# =====================================================================
+# export_type: frozen_bit_summary
+# exported_at: 2026-11-28T16:57:49
+# source: polar_bit_analysis_gui.py
+# N: 512
+# K: 256
+# coderate: 0.500000
+# n_frozen: 256
+# num_profiles: 7
+# source_folder: results_512
+# profiles: AWGN (no_eq, -1.2 dB) | Rayleigh (mmse, 1.0 dB) | Rice (mmse, -0.3 dB) | Log-Normal (mmse, 2.4 dB) | Nakagami-m (mmse, 0.3 dB) | Shadowed-Rician (mmse, 0.5 dB) | Suzuki (mmse, 5.0 dB)
+# =====================================================================
+Perfil,Canal,Eq,SNR [dB],Mod,CSI σe²,Muestras MC,BER<1e-3 [%],Trans. [%],BER>0.4 [%],Empates 0,Cota SC BLER,Coinc. PW [%],Bits ≠ PW,Jaccard(F) PW
+"AWGN (no_eq, -1.2 dB)",awgn,no_eq,-1.2,1b,0.0,1000000,21.7,30.9,47.5,64,1.00e+00,99.6,1,0.9922
+"Rayleigh (mmse, 1.0 dB)",rayleigh,mmse,1.0,1b,0.0,1000000,20.9,38.1,41.0,49,1.00e+00,98.8,3,0.9768
+"Rice (mmse, -0.3 dB)",rice,mmse,-0.3,1b,0.0,1000000,21.3,34.4,44.3,55,1.00e+00,99.6,1,0.9922
+"Log-Normal (mmse, 2.4 dB)",lognormal,mmse,2.4,1b,0.0,1000000,18.0,38.9,43.2,38,1.00e+00,98.8,3,0.9768
+"Nakagami-m (mmse, 0.3 dB)",nakagami,mmse,0.3,1b,0.0,1000000,20.9,36.7,42.4,53,1.00e+00,98.8,3,0.9768
+"Shadowed-Rician (mmse, 0.5 dB)",shadowed_rician,mmse,0.5,1b,0.0,1000000,20.5,37.3,42.2,45,1.00e+00,98.8,3,0.9768
+"Suzuki (mmse, 5.0 dB)",suzuki,mmse,5.0,1b,0.0,1000000,18.9,41.0,40.0,32,1.00e+00,98.4,4,0.9692
