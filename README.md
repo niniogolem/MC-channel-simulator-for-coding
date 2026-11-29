@@ -3,7 +3,8 @@
 Wireless channel simulation platform and Monte Carlo bit-channel reliability designer for **Polar codes** (where optimal frozen bit-channel selection depends on the underlying channel). Built on **TensorFlow** and **NVIDIA Sionna 1.2.2**, the platform includes:
 
 - **Desktop GUI (`polar_sim_gui.py`):** Full PyQt6 graphical interface (in Spanish) for configuring parameters, running Monte Carlo designs, simulating BER/BLER curves and exporting self-documenting CSV datasets without editing code.
-- **Jupyter Lab Notebook (`polar_sim_lab.ipynb`):** Interactive step-by-step notebook version (with Google Colab support) for research, prototyping, and custom experiments.
+- **Jupyter Lab Notebook (`polar_sim_lab.ipynb`):** Interactive step-by-step research notebook (with Google Colab support) featuring all 8 channels, imperfect CSI, automatic design SNR, and the Numba Fast-SSCL backend.
+- **Introductory Legacy Notebook (`polar_sim_legacy.ipynb`):** Simplified, educational Jupyter notebook kept specifically for students new to channel coding—walkthrough of AWGN/Rayleigh/Rice/Lognormal/Suzuki channels, ZF/MMSE equalization, per-bit-channel Monte Carlo Polar construction, and Uncoded vs. Polar vs. Polar+CRC vs. 5G NR LDPC comparisons using pure Sionna blocks.
 - **Offline Bit-Channel Analyzer (`polar_bit_analysis.py` / `polar_bit_analysis_gui.py`):** CLI and PyQt6 GUI tools that compare multiple `BER_bits` designs against 3GPP Polarization Weight, render 4 multi-panel polarization/consensus figures, and export per-graphic CSV datasets.
 
 ---
@@ -69,7 +70,8 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
 ## Repository Structure
 
 - `polar_sim_gui.py` — Standalone PyQt6 desktop simulator & Monte Carlo Polar code designer
-- `polar_sim_lab.ipynb` — Interactive Jupyter Lab notebook version of the simulator
+- `polar_sim_lab.ipynb` — Full-featured interactive Jupyter Lab notebook version of the simulator
+- `polar_sim_legacy.ipynb` — Simplified introductory Jupyter notebook for students learning channel coding and Polar code construction
 - `fast_polar_scl.py` — Self-contained Numba-compiled Fast-SSCL + ASCL Polar decoder (Sionna-compatible)
 - `polar_bit_analysis.py` — Offline polarization & frozen-bit selection analyzer CLI (multi-panel plots + per-graphic CSV exports)
 - `polar_bit_analysis_gui.py` — PyQt6 desktop GUI for interactive bit-channel & frozen-bit analysis (multi-tab plots, sortable table, PNG + CSV export)
@@ -113,9 +115,10 @@ See [`install_instructions_en.txt`](install_instructions_en.txt) (English) or [`
   ```bash
   QT_QPA_PLATFORM=xcb python polar_sim_gui.py --cpu
   ```
-- **Jupyter Lab Notebook:**
+- **Jupyter Lab Notebooks (full lab or introductory legacy version for students):**
   ```bash
   jupyter lab polar_sim_lab.ipynb
+  jupyter lab polar_sim_legacy.ipynb
   ```
 - **Offline Bit-Channel & Frozen-Bit Analysis (CLI or GUI):**
   ```bash
