@@ -34,6 +34,38 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
 
 ---
 
+## Screenshots
+
+### Channel Simulator & BER/BLER Designer (`polar_sim_gui.py`)
+
+**AWGN channel comparison ($N=512, K=256$, BPSK, Fast-SSCL Numba $L=8$ + CRC24A vs. 5G NR LDPC):**
+
+![Polar Simulator GUI — AWGN BER comparison](resources/assets/Screenshot_20261129_093102.png)
+
+**Nakagami-$m$ fading comparison ($N=512, K=256$, QPSK, $m=1.5$, MMSE equalizer, Fast-SSCL Numba $L=8$ + CRC16 vs. 5G NR LDPC):**
+
+![Polar Simulator GUI — Nakagami-m MMSE BER comparison](resources/assets/Screenshot_20261129_093213.png)
+
+### Polar Bit-Channel & Frozen-Bit Analyzer (`polar_bit_analysis_gui.py`)
+
+**Quantitative summary table across 7 wireless channel profiles ($N=2048, K=1024$):**
+
+![Polar Bit Analysis GUI — Quantitative Summary Table](resources/assets/Screenshot_20261129_093321.png)
+
+**Spearman rank-correlation and frozen-set Jaccard similarity heatmaps vs. 3GPP Polarization Weight ($\beta = 2^{1/4}$):**
+
+![Polar Bit Analysis GUI — Spearman and Jaccard Similarity Matrices](resources/assets/Screenshot_20261129_093338.png)
+
+**Ordered empirical bit-channel reliability profiles (log scale) and reflected KDE polarization spectra ($N=2048$):**
+
+![Polar Bit Analysis GUI — Reliability Profiles and Polarization Spectrum](resources/assets/Screenshot_20261129_093359.png)
+
+**Contested bit-channel freeze frequency vs. 3GPP PW rank and Top-15 most channel-sensitive bit-channels:**
+
+![Polar Bit Analysis GUI — Transition Zone and Contested Bit-Channels](resources/assets/Screenshot_20261129_093411.png)
+
+---
+
 ## Repository Structure
 
 - `polar_sim_gui.py` — Standalone PyQt6 desktop simulator & Monte Carlo Polar code designer
@@ -45,7 +77,8 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
 - `tests/test_channels_and_polar_math.py` — Channel unit-power/noise validation, Polar butterfly & Genie-Aided SC checks, equalizer/demapper physics, and binomial CI / PW ranking tests
 - `tests/test_gui_and_io.py` — CSV metadata v1 & `.npz` backup round-trip, headless PyQt6 GUI smoke tests, and offline bit-analysis verification
 - `resources/sionna_env_linux.yml` — Minimal Conda environment for Linux
-- `resources/sionna_env_windows.yml` — Minimal Conda environment for Windows (WSL2)
+- `resources/sionna_env_windows.yml` — Minimal Conda environment for Windows 11 (WSL2)
+- `resources/assets/` — Application screenshots embedded in this README
 - `install_instructions_en.txt` — Step-by-step setup guide (English) for clean Windows + WSL2 machines
 - `install_instructions_es.txt` — Step-by-step setup guide (Spanish) for clean Windows + WSL2 machines
 - `results_*/` — Saved `BER_bits` and `BER_curves` CSV datasets (with simulation metadata headers) and comparison plots
