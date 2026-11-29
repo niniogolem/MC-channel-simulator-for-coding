@@ -1,5 +1,5 @@
-# Entorno Conda optimizado para Windows con WSL2
-# Uso: conda env create -f resources/sionna_env_windows.yml
+# Entorno Conda optimizado para Windows 11 con WSL2 (Ubuntu)
+# Uso (dentro de la terminal WSL2): conda env create -f resources/sionna_env_windows.yml
 name: sionna
 channels:
   - conda-forge
@@ -7,6 +7,7 @@ dependencies:
   - python=3.12
   - pip
   - numpy>=1.26,<2.0
+  - numba>=0.60
   - scipy
   - pandas>=2.0,<3.0
   - matplotlib>=3.8
@@ -16,5 +17,7 @@ dependencies:
   - ipykernel
   - jupyterlab
   - pip:
+      - numpy>=1.26,<2.0
+      # Diseñado exclusivamente para ejecución dentro de WSL2 (Linux); Windows nativo sin WSL2 no es soportado.
       - tensorflow[and-cuda]==2.19.1
       - sionna==1.2.2

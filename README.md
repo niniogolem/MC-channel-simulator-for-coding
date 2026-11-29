@@ -28,7 +28,8 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
 ### Monte Carlo Polar Design & BER/BLER Evaluation
 - **Vectorized Genie-Aided SC Engine:** Single-pass $\mathcal{O}(N \log N)$ Monte Carlo construction with deterministic **Polarization Weight** ($\beta = 2^{1/4}$) tie-breaking for zero-error bit-channels (plus legacy per-bit-channel mode in the notebook).
 - **Automatic Design SNR (`⚡ Auto` in GUI / Module 4 in Notebook):** Estimates the Monte Carlo design $E_b/N_0$ via Common-Random-Numbers (CRN) bit-level Mutual Information bisection across any channel, fading parameters, modulation, equalizer, and code rate, with cooperative cancellation in the GUI.
-- **BER/BLER vs. $E_b/N_0$ comparison:** Simulates and plots **Uncoded**, **Polar (SCL)**, **Polar + CRC** (3GPP 5G NR `CRC24A/B/C`, `CRC16`, `CRC11`, `CRC6`), and **5G NR LDPC** curves, with optional **95% Wilson or Clopper–Pearson confidence bands**.
+- **BER/BLER vs. $E_b/N_0$ comparison:** Simulates and plots **Uncoded**, **Polar (SCL)**, **Polar + CRC** (3GPP 5G NR `CRC24A/B/C`, `CRC16`, `CRC11`, `CRC6`), and **5G NR LDPC** curves (independently selectable in the GUI), with optional **95% Wilson or Clopper–Pearson confidence bands**.
+- **Numba Fast-SSCL + ASCL Polar Backend (`fast_polar_scl.py`):** Decouples XLA-compiled GPU/TF physical-layer LLR generation from a multi-core Numba-compiled Fast-SSCL + Adaptive SCL Polar decoder (`Rate-0`, `Rate-1`, `REP`, `SPC` tree pruning), achieving >2,000× speedup over TF SCL while allowing one-click switching back to `Sionna SCL (TF)`.
 - **Self-documenting CSV export & import:** Exported `BER_bits` and BER/BLER curve CSVs include `# key: value` simulation metadata headers (and 95% CI bounds when enabled) validated on import.
 
 ---
@@ -37,8 +38,12 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
 
 - `polar_sim_gui.py` — Standalone PyQt6 desktop simulator & Monte Carlo Polar code designer
 - `polar_sim_lab.ipynb` — Interactive Jupyter Lab notebook version of the simulator
+- `fast_polar_scl.py` — Self-contained Numba-compiled Fast-SSCL + ASCL Polar decoder (Sionna-compatible)
 - `polar_bit_analysis.py` — Offline polarization & frozen-bit selection analyzer CLI (multi-panel plots + per-graphic CSV exports)
 - `polar_bit_analysis_gui.py` — PyQt6 desktop GUI for interactive bit-channel & frozen-bit analysis (multi-tab plots, sortable table, PNG + CSV export)
+- `tests/test_fast_polar_scl.py` — Automated CRC bit-exactness, noiseless round-trip, differential accuracy vs. Sionna, and throughput benchmark suite
+- `tests/test_channels_and_polar_math.py` — Channel unit-power/noise validation, Polar butterfly & Genie-Aided SC checks, equalizer/demapper physics, and binomial CI / PW ranking tests
+- `tests/test_gui_and_io.py` — CSV metadata v1 & `.npz` backup round-trip, headless PyQt6 GUI smoke tests, and offline bit-analysis verification
 - `resources/sionna_env_linux.yml` — Minimal Conda environment for Linux
 - `resources/sionna_env_windows.yml` — Minimal Conda environment for Windows (WSL2)
 - `install_instructions_en.txt` — Step-by-step setup guide (English) for clean Windows + WSL2 machines
@@ -49,18 +54,22 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
 
 ## Installation & Usage
 
+> **Supported Platforms:** **Linux** (native) and **Windows 11 with WSL2 (Ubuntu + WSLg)**. Native Windows without WSL2 is not recommended or officially supported (TensorFlow 2.19 does not provide NVIDIA GPU acceleration on native Windows).
+
 ### Linux
 ```bash
 conda env create -f resources/sionna_env_linux.yml
 conda activate sionna
+python test_env.py
 ```
 
-### Windows (WSL2 — recommended for NVIDIA GPU acceleration)
+### Windows 11 (WSL2)
 ```bash
 conda env create -f resources/sionna_env_windows.yml
 conda activate sionna
+python test_env.py
 ```
-See [`install_instructions_en.txt`](install_instructions_en.txt) (English) or [`install_instructions_es.txt`](install_instructions_es.txt) (Spanish) for complete step-by-step Windows + WSL2 setup instructions (including Qt6/WSLg dependencies and troubleshooting).
+See [`install_instructions_en.txt`](install_instructions_en.txt) (English) or [`install_instructions_es.txt`](install_instructions_es.txt) (Spanish) for complete step-by-step Windows 11 + WSL2 setup instructions (including Qt6/WSLg dependencies and troubleshooting).
 
 ### Running the Software
 - **Desktop GUI (GPU if available, otherwise CPU):**
@@ -79,6 +88,12 @@ See [`install_instructions_en.txt`](install_instructions_en.txt) (English) or [`
   ```bash
   python polar_bit_analysis.py --folder results_512
   QT_QPA_PLATFORM=xcb python polar_bit_analysis_gui.py --folder results_512
+  ```
+- **Automated Verification & Benchmarks:**
+  ```bash
+  python tests/test_channels_and_polar_math.py
+  python tests/test_gui_and_io.py
+  python tests/test_fast_polar_scl.py
   ```
 
 ---

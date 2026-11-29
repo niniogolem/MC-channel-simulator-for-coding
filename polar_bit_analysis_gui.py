@@ -15,6 +15,20 @@ from datetime import datetime
 import os
 import sys
 
+# En entornos Conda sobre Linux, fontconfig y libxkbcommon pueden no hallar su configuración.
+# Se prioriza el prefijo del entorno (sys.prefix) para evitar avisos por versión de fontconfig.
+if sys.platform.startswith("linux"):
+    for _fc_dir in (os.path.join(sys.prefix, "etc", "fonts"), "/etc/fonts"):
+        _fc_file = os.path.join(_fc_dir, "fonts.conf")
+        if os.path.isfile(_fc_file):
+            os.environ.setdefault("FONTCONFIG_FILE", _fc_file)
+            os.environ.setdefault("FONTCONFIG_PATH", _fc_dir)
+            break
+    for _x11_loc in (os.path.join(sys.prefix, "share", "X11", "locale"), "/usr/share/X11/locale"):
+        if os.path.isfile(os.path.join(_x11_loc, "compose.dir")):
+            os.environ.setdefault("XLOCALEDIR", _x11_loc)
+            break
+
 import numpy as np
 
 from PyQt6.QtCore import Qt
@@ -83,8 +97,12 @@ class NumericTableWidgetItem(QTableWidgetItem):
             self._is_num = False
 
     def __lt__(self, other):
-        if isinstance(other, NumericTableWidgetItem) and self._is_num and other._is_num:
-            return self._num_val < other._num_val
+        if isinstance(other, NumericTableWidgetItem):
+            if self._is_num and other._is_num:
+                return self._num_val < other._num_val
+            # Orden débil estricto: los valores numéricos preceden siempre a los no numéricos.
+            if self._is_num != other._is_num:
+                return self._is_num
         return super().__lt__(other)
 
 
@@ -352,7 +370,7 @@ class PolarBitAnalysisGUI(QMainWindow):
     def auto_load_initial_folder(self, initial_folder):
         used_dir, paths = pba.discover_csv_paths(initial_folder, "*_BER_bits_*.csv")
         if paths:
-            self.load_files(paths, folder=used_dir, replace=True)
+            self.load_files(paths, folder=used_dir, replace=True, silent_empty=True)
         else:
             self.clear_views("Seleccione una carpeta o agregue archivos *_BER_bits_*.csv (formato v1).")
             self.update_export_buttons()
@@ -378,6 +396,9 @@ class PolarBitAnalysisGUI(QMainWindow):
         _, paths = pba.discover_csv_paths(self.current_folder, "*_BER_bits_*.csv")
         if paths:
             self.load_files(paths, folder=self.current_folder, replace=True)
+        else:
+            self.clear_profiles()
+            self.log(f"⚠️ No se encontraron archivos '*_BER_bits_*.csv' en: {self.current_folder}")
 
     def add_files_dialog(self):
         start_dir = self.current_folder if os.path.isdir(self.current_folder) else os.getcwd()
@@ -390,28 +411,58 @@ class PolarBitAnalysisGUI(QMainWindow):
         folder = self.current_folder or os.path.dirname(paths[0])
         self.load_files(paths, folder=folder, replace=(len(self.all_profiles) == 0))
 
-    def load_files(self, file_paths, folder="", replace=True):
+    def load_files(self, file_paths, folder="", replace=True, silent_empty=False):
         expected_n = None if replace else self.current_n
-        loaded, inferred_n = pba.load_ber_profiles(file_paths, expected_n=expected_n)
+        load_warnings = []
+        loaded, inferred_n = pba.load_ber_profiles(
+            file_paths, expected_n=expected_n, warnings_out=load_warnings
+        )
+        for w_msg in load_warnings:
+            self.log(w_msg)
         skipped = len(file_paths) - len(loaded)
 
         if not loaded:
-            QMessageBox.warning(
-                self, "Sin Perfiles Válidos",
+            msg = (
                 "Ninguno de los archivos seleccionados es un CSV BER_bits válido en formato v1 "
                 "(requiere cabecera de metadatos '# clave: valor' con 'export_type: ber_bits'"
-                + (f" y longitud N={expected_n}" if expected_n else "") + ").",
+                + (f" y longitud N={expected_n}" if expected_n else "") + ")."
             )
+            if not self.all_profiles:
+                self.clear_views("Seleccione una carpeta o agregue archivos *_BER_bits_*.csv válidos (formato v1).")
+                self.update_export_buttons()
+            if silent_empty:
+                self.log(f"⚠️ {msg}")
+            else:
+                QMessageBox.warning(self, "Sin Perfiles Válidos", msg)
             return
 
+        preserved_checks = None
         if replace:
             self.all_profiles = loaded
             self.current_n = inferred_n
             self.current_folder = folder or os.path.dirname(loaded[0]["path"])
             self.edit_folder.setText(self.current_folder)
+            self._sync_controls_for_loaded_n()
+            self._populate_profile_list()
+            self.log(
+                f"📂 Cargados {len(loaded)} perfil(es) (N={self.current_n})"
+                + (f"; {skipped} archivo(s) omitido(s)." if skipped > 0 else ".")
+            )
         else:
-            existing_paths = {os.path.abspath(p["path"]) for p in self.all_profiles}
-            added = [p for p in loaded if os.path.abspath(p["path"]) not in existing_paths]
+            preserved_checks = {}
+            for row in range(self.list_profiles.count()):
+                item = self.list_profiles.item(row)
+                if item is not None:
+                    idx = item.data(Qt.ItemDataRole.UserRole)
+                    if idx is not None and 0 <= idx < len(self.all_profiles):
+                        preserved_checks[os.path.realpath(self.all_profiles[idx]["path"])] = item.checkState()
+
+            n_changed = self.current_n is None or self.current_n != inferred_n
+            if self.current_n is None:
+                self.current_n = inferred_n
+            existing_paths = {os.path.realpath(p["path"]) for p in self.all_profiles}
+            added = [p for p in loaded if os.path.realpath(p["path"]) not in existing_paths]
+            duplicates = len(loaded) - len(added)
             self.all_profiles.extend(added)
             for p in self.all_profiles:
                 p["label"] = pba.build_profile_label(p["meta"], p["path"])
@@ -419,13 +470,17 @@ class PolarBitAnalysisGUI(QMainWindow):
             if not self.current_folder and folder:
                 self.current_folder = folder
                 self.edit_folder.setText(self.current_folder)
+            if n_changed:
+                self._sync_controls_for_loaded_n()
+            self._populate_profile_list(preserved_checks=preserved_checks)
+            extras = []
+            if duplicates > 0:
+                extras.append(f"{duplicates} ya cargado(s)")
+            if skipped > 0:
+                extras.append(f"{skipped} archivo(s) omitido(s)")
+            suffix = ("; " + ", ".join(extras) + ".") if extras else "."
+            self.log(f"➕ Agregados {len(added)} perfil(es) nuevo(s) (N={self.current_n}){suffix}")
 
-        self._sync_controls_for_loaded_n()
-        self._populate_profile_list()
-        self.log(
-            f"📂 Cargados {len(loaded)} perfil(es) (N={self.current_n})"
-            + (f"; {skipped} archivo(s) omitido(s)." if skipped > 0 else ".")
-        )
         self.refresh_analysis()
 
     def _sync_controls_for_loaded_n(self):
@@ -460,14 +515,19 @@ class PolarBitAnalysisGUI(QMainWindow):
         if custom_idx >= 0:
             self.combo_rate.setCurrentIndex(custom_idx)
 
-    def _populate_profile_list(self):
+    def _populate_profile_list(self, preserved_checks=None):
         self._syncing_controls = True
         try:
             self.list_profiles.clear()
             for idx, prof in enumerate(self.all_profiles):
                 item = QListWidgetItem(prof["label"])
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked)
+                abs_path = os.path.realpath(prof["path"])
+                state = (
+                    preserved_checks.get(abs_path, Qt.CheckState.Checked)
+                    if preserved_checks is not None else Qt.CheckState.Checked
+                )
+                item.setCheckState(state)
                 item.setData(Qt.ItemDataRole.UserRole, idx)
                 item.setToolTip(prof["path"])
                 self.list_profiles.addItem(item)

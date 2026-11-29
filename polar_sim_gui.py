@@ -32,6 +32,20 @@ elif os.getenv("CUDA_VISIBLE_DEVICES") is None:
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
+# En entornos Conda sobre Linux, fontconfig y libxkbcommon pueden no hallar su configuración.
+# Se prioriza el prefijo del entorno (sys.prefix) para evitar avisos por versión de fontconfig.
+if sys.platform.startswith("linux"):
+    for _fc_dir in (os.path.join(sys.prefix, "etc", "fonts"), "/etc/fonts"):
+        _fc_file = os.path.join(_fc_dir, "fonts.conf")
+        if os.path.isfile(_fc_file):
+            os.environ.setdefault("FONTCONFIG_FILE", _fc_file)
+            os.environ.setdefault("FONTCONFIG_PATH", _fc_dir)
+            break
+    for _x11_loc in (os.path.join(sys.prefix, "share", "X11", "locale"), "/usr/share/X11/locale"):
+        if os.path.isfile(os.path.join(_x11_loc, "compose.dir")):
+            os.environ.setdefault("XLOCALEDIR", _x11_loc)
+            break
+
 import tensorflow as tf
 
 
@@ -64,6 +78,15 @@ except ImportError:
     _scipy_beta = None
     _scipy_norm = None
 
+try:
+    from fast_polar_scl import (
+        FastPolarSCLDecoder,
+        NUMBA_AVAILABLE as FAST_POLAR_AVAILABLE,
+    )
+except ImportError:
+    FastPolarSCLDecoder = None
+    FAST_POLAR_AVAILABLE = False
+
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QStandardItemModel
 from PyQt6.QtWidgets import (
@@ -73,6 +96,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -174,6 +198,24 @@ RNG_SEED_MODULUS = 2**31 - 1       # Límite entero con signo de 32 bits (primo 
 AUTO_SNR_TARGET_ALPHA = 0.88
 AUTO_SNR_BISECTION_STEPS = 12
 AUTO_SNR_MIN_FADING_BLOCKS = 4096
+POLAR_BACKEND_NUMBA = "numba"
+POLAR_BACKEND_SIONNA = "sionna"
+DEFAULT_POLAR_BACKEND = POLAR_BACKEND_NUMBA if FAST_POLAR_AVAILABLE else POLAR_BACKEND_SIONNA
+
+
+def default_ber_batch_and_iters(backend, has_gpu=HAS_GPU):
+    """Devuelve (lote_berplot, max_iter_ber) óptimos (~10,000 tramas/punto) según motor y GPU/CPU."""
+    if backend == POLAR_BACKEND_NUMBA and FAST_POLAR_AVAILABLE:
+        return (2048, 5) if has_gpu else (512, 20)
+    return (256, 40) if has_gpu else (200, 50)
+
+
+DEFAULT_LOTE_BER, DEFAULT_MAX_ITER_BER = default_ber_batch_and_iters(DEFAULT_POLAR_BACKEND, HAS_GPU)
+BER_CHUNK_BATCHES = 5 if HAS_GPU else 1
+POLAR_SCL_TF_MAX_N = 1024          # Sionna 1.2.2 _decode_tf segfaultea TF 2.19 con N>=2048; usa cpu_only=True automáticamente
+HYBRID_SC_MIN_CRC_LEN = 16         # Umbral mínimo de CRC para ruta rápida SC→SCL (evita falsos positivos en CRC6/CRC11)
+POLAR_SCL_USE_SCATTER = False      # Opcional para ahorro de VRAM (suele ser ~1.8× más lento en GPU)
+POLAR_SCL_CPU_ONLY = False         # Forzar ruta NumPy también para N<=1024 (útil para benchmark CPU)
 BER_MIN_YLIM = 1e-6
 BER_FLOOR_YLIM = 1e-9
 CI_METHOD_LABELS = {
@@ -296,6 +338,12 @@ TOOLTIPS = {
         "Número de trayectorias candidatas en paralelo para decodificación Polar SCL.\n"
         "Recomendado: 8 (buen equilibrio BER/velocidad; 1 = SC simple, 16–32 = más lento)."
     ),
+    "polar_backend": (
+        "Motor de decodificación Polar para las curvas BER/BLER:\n"
+        "• Fast-SSCL (Numba): decodificador Fast-SSCL + ASCL compilado con Numba en paralelo "
+        "(poda Rate-0/Rate-1/REP/SPC, capa física XLA en GPU/TF; decenas a cientos de veces más rápido).\n"
+        "• Sionna SCL (TF): decodificador nativo de Sionna sobre TensorFlow."
+    ),
     "llr": (
         "Límite simétrico [-clip, +clip] aplicado a los LLR del demapeador\n"
         "para evitar desbordamiento o inestabilidad numérica.\n"
@@ -337,8 +385,9 @@ TOOLTIPS = {
         "Recomendado: 13 (pasos de 1 dB entre 0 y 12 dB)."
     ),
     "lote_ber": (
-        "Palabras código simuladas por lote al evaluar las curvas BER/BLER.\n"
-        "Recomendado: 200 (aumentar para acelerar en GPU si la memoria lo permite)."
+        "Palabras código simuladas en paralelo por lote al evaluar las curvas BER/BLER.\n"
+        "Con Fast-SSCL (Numba): recomendado 2048 en GPU (512 en CPU), con consumo mínimo de RAM.\n"
+        "Con Sionna SCL (TF): recomendado 256 en GPU (200 en CPU)."
     ),
     "target_errors": (
         "Criterio de parada temprana por punto de Eb/N0: detiene el punto al acumular "
@@ -349,7 +398,12 @@ TOOLTIPS = {
         "Límite máximo de lotes evaluados en cada punto de Eb/N0 si no se alcanzan "
         "los errores de bloque objetivo.\n"
         "Si ocurren 0 errores tras el máximo de iteraciones, los puntos superiores se omiten.\n"
-        "Por defecto: 50."
+        "Por defecto ajustado a ~10,000 tramas/punto (5 × 2048 con Numba+GPU; 40 × 256 con Sionna+GPU)."
+    ),
+    "ber_curves": (
+        "Seleccione qué sistemas simular y graficar en el barrido BER/BLER.\n"
+        "Desmarcar curvas no necesarias (por ejemplo Polar SCL sin CRC al comparar "
+        "Polar + CRC vs. LDPC) reduce significativamente el tiempo total."
     ),
 }
 
@@ -366,7 +420,11 @@ def compute_info_bits(N, rate_spec, bitsxsimb=1):
 
 
 def compute_polarization_weights(N):
-    """Calcula el vector de pesos de polarización W_PW(i) con β = 2^(1/4) (3GPP)."""
+    """Calcula el vector de pesos de polarización W_PW(i) con β = 2^(1/4) (3GPP).
+
+    Usa expansión binaria vectorizada: para cada índice i ∈ [0, N-1], desplaza sus n = log2(N)
+    bits mediante `(indices >> k) & 1` y acumula W_PW(i) = Σ_k b_k(i) · 2^(k/4).
+    """
     n_len = int(N)
     if n_len < 1 or (n_len & (n_len - 1)) != 0:
         raise ValueError(f"N ({N}) debe ser una potencia de 2 >= 1.")
@@ -485,6 +543,7 @@ def format_csv_metadata_header(params, export_type, source="polar_sim_gui.py", e
             entries.append(("snr_simulacion_db", p["snr_simulacion"]))
     elif export_type == "ber_bler_curves":
         for src_k, out_k in (
+            ("polar_backend", "polar_backend"),
             ("ebno_min", "ebno_min_db"),
             ("ebno_max", "ebno_max_db"),
             ("ebno_rango", "ebno_rango"),
@@ -561,16 +620,24 @@ def save_mc_backup(backup_path, ber_bits, next_index, params, error_counts=None,
         payload["error_counts"] = np.asarray(error_counts, dtype=np.int64)
         payload["completed_iters"] = np.int64(completed_iters)
 
-    np.savez(tmp_path, **payload)
-    # Reintentos breves ante bloqueos temporales de archivo en Windows (antivirus/OneDrive).
-    for attempt in range(3):
-        try:
-            os.replace(tmp_path, backup_path)
-            return
-        except PermissionError:
-            if attempt == 2:
-                raise
-            time.sleep(0.05)
+    try:
+        np.savez(tmp_path, **payload)
+        # Reintentos breves ante bloqueos temporales de archivo en Windows (antivirus/OneDrive).
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, backup_path)
+                return
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def load_mc_backup_state(backup_path):
@@ -662,27 +729,52 @@ def assess_system_resources(params, mode, has_gpu=HAS_GPU, mem_info=None, cpu_co
         lote_ber = int(params["lote_berplot"])
         ebno_pts = int(params["ebno_rango"])
         list_scl = int(params["list_scl"])
-        est_ber_gb = (lote_ber * N * list_scl * 32) / (1024 ** 3)
+        polar_enabled = bool(params.get("sim_polar", True) or params.get("sim_polar_crc", True))
+        use_numba = (
+            FAST_POLAR_AVAILABLE
+            and params.get("polar_backend", DEFAULT_POLAR_BACKEND) == POLAR_BACKEND_NUMBA
+        )
+        eff_list_scl = list_scl if polar_enabled else 1
+
+        if use_numba:
+            # Fast-SSCL (Numba) usa buffers privados por hilo (~11*N*L bytes/hilo) + tensores LLR [lote, N].
+            est_ber_gb = (lote_ber * N * 16 + cores * N * eff_list_scl * 16) / (1024 ** 3)
+        else:
+            est_ber_gb = (lote_ber * N * eff_list_scl * 32) / (1024 ** 3)
 
         if mem_pct >= 75.0 or avail_gb < 2.0 or est_ber_gb > max(0.5, avail_gb * 0.4):
             warnings.append(
                 f"Memoria RAM disponible limitada ({avail_gb:.1f} GB libres, {mem_pct:.0f}% en uso) "
-                f"para lote BER={lote_ber} con SCL={list_scl}."
+                f"para lote BER={lote_ber} con SCL={eff_list_scl}."
             )
-            recommendations["lote_berplot"] = max(20, min(lote_ber // 2, 100))
-            if list_scl > 4:
+            lote_cap = 1024 if use_numba else (512 if has_gpu else 100)
+            lote_floor = 128 if use_numba else (64 if has_gpu else 20)
+            recommendations["lote_berplot"] = max(lote_floor, min(lote_ber // 2, lote_cap))
+            if polar_enabled and not use_numba and list_scl > 4:
                 recommendations["list_scl"] = 4
 
-        if not has_gpu and (N >= 1024 or ebno_pts > 15 or list_scl >= 8 or lote_ber > 100):
+        if not use_numba and polar_enabled and N >= 512 and lote_ber > 512:
+            warnings.append(
+                f"El motor Sionna SCL (TF) con lote BER={lote_ber} y N={N} requiere mucha VRAM "
+                "y puede ser lento en SNR bajo; se recomienda lote <= 256 (o usar Fast-SSCL Numba)."
+            )
+            recommendations["lote_berplot"] = min(
+                recommendations.get("lote_berplot", lote_ber), 256 if has_gpu else 100
+            )
+
+        if not has_gpu and not use_numba and (
+            N >= 1024 or ebno_pts > 15 or (polar_enabled and list_scl >= 8) or lote_ber > 100
+        ):
             warnings.append(
                 f"Ejecutando en CPU ({cores} hilos, sin GPU NVIDIA): el barrido BER "
-                f"({ebno_pts} puntos, N={N}, SCL={list_scl}) puede ser muy lento."
+                f"({ebno_pts} puntos, N={N}, SCL={eff_list_scl}) puede ser muy lento."
             )
             recommendations["lote_berplot"] = min(
                 recommendations.get("lote_berplot", lote_ber), 100
             )
             recommendations["ebno_rango"] = min(ebno_pts, 11)
-            recommendations["list_scl"] = min(recommendations.get("list_scl", list_scl), 4)
+            if polar_enabled:
+                recommendations["list_scl"] = min(recommendations.get("list_scl", list_scl), 4)
             if not lock_n and N >= 1024:
                 recommendations["N"] = 512
 
@@ -736,7 +828,11 @@ def _sample_unit_phasor(shape):
 
 
 def _sample_lognormal_amplitude(shape, sigma_db):
-    """Genera amplitudes lognormales e^z normalizadas a potencia unitaria E[e^(2z)] = 1."""
+    """Genera amplitudes lognormales e^z normalizadas a potencia unitaria E[e^(2z)] = 1.
+
+    Como E[e^(2Z)] = exp(2*mu_ln + 2*sigma_ln^2) para Z ~ N(mu_ln, sigma_ln^2), fijar
+    mu_ln = -sigma_ln^2 garantiza potencia media unitaria exacta sin sesgo en Eb/N0.
+    """
     sigma_lin = tf.cast(tf.math.log(10.0) / 20.0 * sigma_db, tf.float32)
     mu_ln = -tf.square(sigma_lin)
     z = sionna.phy.config.tf_rng.normal(shape, mean=mu_ln, stddev=sigma_lin, dtype=tf.float32)
@@ -765,7 +861,12 @@ def _prepare_fading_context(x, bloq_coher, ebno_db, bitsxsimb, coderate):
 
 
 def _sample_gamma_unit_mean(shape, m_param):
-    """Genera muestras Gamma(m, m) de media unitaria compatibles con XLA (Marsaglia-Tsang)."""
+    """Genera muestras Gamma(m, m) de media unitaria compatibles con XLA (Marsaglia-Tsang).
+
+    tf.random.gamma no es soportado por XLA, por lo que se implementa Marsaglia-Tsang (2000)
+    vectorizado sobre tf.while_loop para alpha = m (o m + 1 si 0.5 <= m < 1), aplicando la
+    identidad Gamma(m) = Gamma(m + 1) · U^(1/m) y dividiendo por m para obtener E[|h|^2] = 1.
+    """
     m_tf = tf.cast(m_param, tf.float32)
     alpha = tf.where(m_tf < 1.0, m_tf + 1.0, m_tf)
     d = alpha - (1.0 / 3.0)
@@ -936,7 +1037,13 @@ def zf(y, h, no, eps=1e-12):
 
 @tf.function(jit_compile=True)
 def mmse(y, h, no, csi_err_var=0.0, eps=1e-12):
-    """Ecualizador LMMSE con contracción de Wiener: corrige sesgo LS y recalibra N0_eff."""
+    """Ecualizador LMMSE con contracción de Wiener: corrige sesgo LS y recalibra N0_eff.
+
+    Dado h_hat = h + e_h con E[|h|^2] = 1 y E[|e_h|^2] = sigma_e^2, el estimador LMMSE
+    del canal es h_LMMSE = rho * h_hat con rho = 1 / (1 + sigma_e^2) y varianza residual
+    sigma_tilde^2 = sigma_e^2 * rho. Al compensar fase/escala sobre h_LMMSE, el ruido
+    efectivo post-ecualización incorpora el término residual: N0_eff = (N0 + sigma_tilde^2) / |h_LMMSE|^2.
+    """
     sigma_e_sq = tf.maximum(tf.cast(csi_err_var, tf.float32), 0.0)
     rho = 1.0 / (1.0 + sigma_e_sq)
     h_lmmse = tf.cast(rho, tf.complex64) * h
@@ -1064,7 +1171,11 @@ def apply_channel_and_equalizer(x, ebno_db, coderate, params, common_blocks):
 # =====================================================================
 
 def _boxplus_exact(a, b):
-    """Operador box-plus exacto en dominio logarítmico (corrección de Jacobi sin desbordamiento)."""
+    """Operador box-plus exacto en dominio logarítmico (corrección de Jacobi sin desbordamiento).
+
+    Evalúa ln((1 + e^(a+b)) / (e^a + e^b)) = sign(a)*sign(b)*min(|a|, |b|) + ln(1+e^-|a+b|)
+    - ln(1+e^-|a-b|) mediante softplus(-|.|) para evitar desbordamientos en float32.
+    """
     min_sum = tf.sign(a) * tf.sign(b) * tf.minimum(tf.abs(a), tf.abs(b))
     jacobi = tf.math.softplus(-tf.abs(a + b)) - tf.math.softplus(-tf.abs(a - b))
     return min_sum + jacobi
@@ -1092,7 +1203,13 @@ def polar_encode_butterfly(u_bits):
 
 @tf.function(jit_compile=True)
 def polar_genie_sc_errors(llr_sionna, u_bits):
-    """Motor SC vectorizado asistido por genio en una sola pasada (retorna errores [N] por lote)."""
+    """Motor SC vectorizado asistido por genio en una sola pasada (retorna errores [N] por lote).
+
+    Clave algorítmica O(N log N): como el genio conoce el vector verdadero u_bits, precalcula
+    todas las sumas parciales intermedias `stages[s]` hacia adelante y luego propaga en paralelo
+    los N bit-canales desde la raíz (etapa n) hasta las hojas (etapa 0), reemplazando las N
+    pasadas secuenciales O(N^2 log N) del modo legado por una sola propagación tensorial.
+    """
     n_len = u_bits.shape[-1]
     if n_len is None or n_len < 2 or (n_len & (n_len - 1)) != 0:
         raise ValueError(
@@ -1161,41 +1278,139 @@ class SinCodigo(BaseSystemBlock):
 
 
 class CodigoPolar(BaseSystemBlock):
-    """Sistema con código Polar y decodificación SCL."""
+    """Sistema con código Polar y decodificación Fast-SSCL (Numba) o Sionna SC/SCL (TF)."""
 
     def __init__(self, params, common_blocks, bits_congelados):
         super().__init__(params, common_blocks)
-        self.polar_codif = sionna.phy.fec.polar.encoding.PolarEncoder(bits_congelados, self.p["N"])
-        self.polar_decodif = sionna.phy.fec.polar.decoding.PolarSCLDecoder(
-            bits_congelados, self.p["N"], list_size=self.p["list_scl"]
-        )
+        list_size = int(self.p["list_scl"])
+        n_len = int(self.p["N"])
+        self.polar_codif = sionna.phy.fec.polar.encoding.PolarEncoder(bits_congelados, n_len)
 
-    def call(self, batch_size, ebno_db):
+        requested_backend = self.p.get("polar_backend", DEFAULT_POLAR_BACKEND)
+        self.use_numba_decoder = bool(
+            FAST_POLAR_AVAILABLE and requested_backend == POLAR_BACKEND_NUMBA
+        )
+        self.use_sc_fastpath = list_size == 1
+        self.use_cpu_only = False
+        self.numba_decoder = None
+        self.polar_decodif = None
+
+        if self.use_numba_decoder:
+            self.numba_decoder = FastPolarSCLDecoder(
+                bits_congelados,
+                n_len,
+                list_size=list_size,
+                crc_degree=None,
+                use_ascl=False,
+            )
+        elif list_size == 1:
+            self.polar_decodif = sionna.phy.fec.polar.decoding.PolarSCDecoder(
+                bits_congelados, n_len
+            )
+        else:
+            # En Sionna 1.2.2, _decode_tf desenrolla el árbol SCL estáticamente y provoca segfault en TF 2.19 para N >= 2048.
+            self.use_cpu_only = bool(POLAR_SCL_CPU_ONLY or (n_len > POLAR_SCL_TF_MAX_N))
+            self.polar_decodif = sionna.phy.fec.polar.decoding.PolarSCLDecoder(
+                bits_congelados,
+                n_len,
+                list_size=list_size,
+                cpu_only=self.use_cpu_only,
+                use_scatter=POLAR_SCL_USE_SCATTER,
+            )
+
+    def generate_batch_llrs(self, batch_size, ebno_db):
+        """Capa física pura TF/XLA: codifica, intercala, modula, aplica canal/ecualizador y devuelve (b, llr)."""
         b = self.cb["datos"]([batch_size, self.p["K"]])
         x = self.cb["mapeador"](self.cb["interleaver"](self.polar_codif(b)))
         llr = self.apply_channel_and_eq(x, ebno_db, coderate=self.p["K"] / self.p["N"])
+        return b, llr
+
+    def decode_llrs_numpy(self, llr_np):
+        """Decodifica un lote contiguo float32 [batch, N] de LLRs Sionna en paralelo con Numba."""
+        return self.numba_decoder.decode_batch(llr_np)
+
+    def call(self, batch_size, ebno_db):
+        if self.polar_decodif is None:
+            raise RuntimeError(
+                "CodigoPolar está configurado con el motor Numba Fast-SSCL; "
+                "use generate_batch_llrs() seguido de decode_llrs_numpy()."
+            )
+        b, llr = self.generate_batch_llrs(batch_size, ebno_db)
         return b, self.polar_decodif(llr)
 
 
 class CodigoPolarCRC(BaseSystemBlock):
-    """Sistema con código Polar y verificación CRC 3GPP 5G NR (CA-SCL)."""
+    """Sistema con código Polar y verificación CRC 3GPP 5G NR (Fast-SSCL + ASCL Numba o Sionna CA-SCL)."""
 
     def __init__(self, params, common_blocks, bits_congelados):
         super().__init__(params, common_blocks)
-        self.polar_codif = sionna.phy.fec.polar.encoding.PolarEncoder(bits_congelados, self.p["N"])
-        self.polar_decodif = sionna.phy.fec.polar.decoding.PolarSCLDecoder(
-            bits_congelados,
-            self.p["N"],
-            list_size=self.p["list_scl"],
-            crc_degree=self.p["crc_degree"],
-        )
+        list_size = int(self.p["list_scl"])
+        n_len = int(self.p["N"])
+        crc_len = int(self.cb["crc_long"])
+        self.polar_codif = sionna.phy.fec.polar.encoding.PolarEncoder(bits_congelados, n_len)
 
-    def call(self, batch_size, ebno_db):
+        requested_backend = self.p.get("polar_backend", DEFAULT_POLAR_BACKEND)
+        self.use_numba_decoder = bool(
+            FAST_POLAR_AVAILABLE and requested_backend == POLAR_BACKEND_NUMBA
+        )
+        self.use_sc_fastpath = list_size == 1
+        self.use_hybrid_sc = False
+        self.use_cpu_only = False
+        self.numba_decoder = None
+        self.polar_decodif = None
+
+        if self.use_numba_decoder:
+            # Respeta HYBRID_SC_MIN_CRC_LEN para evitar falsos positivos en SC con CRCs cortos (CRC6/CRC11).
+            self.use_hybrid_sc = (list_size > 1) and (crc_len >= HYBRID_SC_MIN_CRC_LEN)
+            self.numba_decoder = FastPolarSCLDecoder(
+                bits_congelados,
+                n_len,
+                list_size=list_size,
+                crc_degree=self.p["crc_degree"],
+                use_ascl=self.use_hybrid_sc,
+                strip_crc=True,
+            )
+        elif list_size == 1:
+            # Con L=1 solo existe una trayectoria candidata (SC), por lo que la salida es bit-exacta.
+            self.polar_decodif = sionna.phy.fec.polar.decoding.PolarSCDecoder(
+                bits_congelados, n_len
+            )
+        else:
+            # En Sionna 1.2.2, use_hybrid_sc=True ejecuta SC+CRC en GPU y solo recurre a SCL NumPy en fallos de CRC
+            # (evitando completamente _decode_tf incluso para N >= 2048).
+            self.use_hybrid_sc = crc_len >= HYBRID_SC_MIN_CRC_LEN
+            self.use_cpu_only = bool(POLAR_SCL_CPU_ONLY or (n_len > POLAR_SCL_TF_MAX_N))
+            self.polar_decodif = sionna.phy.fec.polar.decoding.PolarSCLDecoder(
+                bits_congelados,
+                n_len,
+                list_size=list_size,
+                crc_degree=self.p["crc_degree"],
+                use_hybrid_sc=self.use_hybrid_sc,
+                cpu_only=self.use_cpu_only,
+                use_scatter=POLAR_SCL_USE_SCATTER,
+            )
+
+    def generate_batch_llrs(self, batch_size, ebno_db):
+        """Capa física pura TF/XLA: CRC, Polar, intercalado, modulación, canal/ecualizador -> (b, llr)."""
         k_efec = self.p["K"] - self.cb["crc_long"]
         b = self.cb["datos"]([batch_size, k_efec])
         bits_codif = self.polar_codif(self.cb["crc_codif"](b))
         x = self.cb["mapeador"](self.cb["interleaver"](bits_codif))
         llr = self.apply_channel_and_eq(x, ebno_db, coderate=k_efec / self.p["N"])
+        return b, llr
+
+    def decode_llrs_numpy(self, llr_np):
+        """Decodifica un lote contiguo float32 [batch, N] de LLRs Sionna y retorna [batch, K - crc_len]."""
+        return self.numba_decoder.decode_batch(llr_np)
+
+    def call(self, batch_size, ebno_db):
+        if self.polar_decodif is None:
+            raise RuntimeError(
+                "CodigoPolarCRC está configurado con el motor Numba Fast-SSCL; "
+                "use generate_batch_llrs() seguido de decode_llrs_numpy()."
+            )
+        k_efec = self.p["K"] - self.cb["crc_long"]
+        b, llr = self.generate_batch_llrs(batch_size, ebno_db)
         b_hat = self.polar_decodif(llr)[..., :k_efec]
         return b, b_hat
 
@@ -1330,7 +1545,7 @@ class MonteCarloWorker(QThread):
         num_iter = self.p["num_iter"]
         bits_congelados = np.array([j for j in range(N) if j != bit_idx])
         codificador_temp = sionna.phy.fec.polar.encoding.PolarEncoder(bits_congelados, N)
-        decodificador_temp = sionna.phy.fec.polar.decoding.PolarSCLDecoder(bits_congelados, N, list_size=1)
+        decodificador_temp = sionna.phy.fec.polar.decoding.PolarSCDecoder(bits_congelados, N)
 
         # Grafo TF estándar sin XLA anidado por bit-canal para prevenir fugas de memoria.
         @tf.function
@@ -1591,23 +1806,60 @@ class BERSimWorker(QThread):
         display_name = log_name or label
         num_points = len(ebno_dbs)
         total_work = total_curves * num_points
-        batch_size_tf = tf.constant(int(self.p["lote_berplot"]), dtype=tf.int32)
+        batch_size_int = int(self.p["lote_berplot"])
+        batch_size_tf = tf.constant(batch_size_int, dtype=tf.int32)
+        uses_numba = bool(getattr(model, "use_numba_decoder", False))
+        uses_cpu_scl = bool(getattr(model, "use_cpu_only", False))
+        chunk_batches = 1 if (uses_cpu_scl or not HAS_GPU) else max(1, int(BER_CHUNK_BATCHES))
 
         self.log_signal.emit(
             f"Ejecutando simulación BER/BLER: {display_name} "
-            f"(objetivo={target_errors} bloques con error, máx={max_iter} lotes/punto)..."
+            f"(lote={batch_size_int}, objetivo={target_errors} bloques con error, máx={max_iter} lotes/punto)..."
         )
 
-        @tf.function
-        def eval_batch(ebno_tf):
-            b, b_out = model(batch_size_tf, ebno_tf)
-            b_hat = tf.cast(b_out > 0.0, b.dtype) if soft_estimates else tf.cast(b_out, b.dtype)
-            neq = tf.not_equal(b, b_hat)
-            bit_err = tf.math.count_nonzero(neq, dtype=tf.int64)
-            total_bits = tf.size(b, out_type=tf.int64)
-            block_err = tf.math.count_nonzero(tf.reduce_any(neq, axis=-1), dtype=tf.int64)
-            total_blocks = tf.cast(tf.shape(b)[0], tf.int64)
-            return bit_err, total_bits, block_err, total_blocks
+        gen_batch_xla = None
+        eval_chunk = None
+
+        if uses_numba:
+            # Desacoplamiento limpio: la capa física corre en TF/XLA y Numba decodifica en CPU fuera de @tf.function.
+            @tf.function(
+                jit_compile=True,
+                input_signature=[tf.TensorSpec(shape=(), dtype=tf.float32)],
+            )
+            def gen_batch_xla(ebno_tf):
+                return model.generate_batch_llrs(batch_size_int, ebno_tf)
+        else:
+            @tf.function(
+                input_signature=[
+                    tf.TensorSpec(shape=(), dtype=tf.float32),
+                    tf.TensorSpec(shape=(), dtype=tf.int32),
+                    tf.TensorSpec(shape=(), dtype=tf.int64),
+                ]
+            )
+            def eval_chunk(ebno_tf, max_steps_tf, rem_target_tf):
+                zero = tf.constant(0, dtype=tf.int64)
+                step0 = tf.constant(0, dtype=tf.int32)
+
+                def cond(step, _be, _tb, ble, _tbl):
+                    return tf.logical_and(step < max_steps_tf, ble < rem_target_tf)
+
+                def body(step, be, tb, ble, tbl):
+                    b, b_out = model(batch_size_tf, ebno_tf)
+                    b_hat = tf.cast(b_out > 0.0, b.dtype) if soft_estimates else tf.cast(b_out, b.dtype)
+                    neq = tf.not_equal(b, b_hat)
+                    bit_err = tf.math.count_nonzero(neq, dtype=tf.int64)
+                    total_bits_b = tf.size(b, out_type=tf.int64)
+                    block_err = tf.math.count_nonzero(tf.reduce_any(neq, axis=-1), dtype=tf.int64)
+                    total_blocks_b = tf.cast(tf.shape(b)[0], tf.int64)
+                    return step + 1, be + bit_err, tb + total_bits_b, ble + block_err, tbl + total_blocks_b
+
+                steps_run, be, tb, ble, tbl = tf.while_loop(
+                    cond,
+                    body,
+                    loop_vars=(step0, zero, zero, zero, zero),
+                    parallel_iterations=1,
+                )
+                return tf.stack([be, tb, ble, tbl, tf.cast(steps_run, tf.int64)])
 
         ber_vals = np.zeros(num_points, dtype=np.float64)
         bler_vals = np.zeros(num_points, dtype=np.float64)
@@ -1625,21 +1877,46 @@ class BERSimWorker(QThread):
 
                 ebno_tf = tf.constant(float(ebno_val), dtype=tf.float32)
                 bit_errors = total_bits = block_errors = total_blocks = 0
+                iters_done = 0
 
-                for _ in range(max_iter):
-                    if self._stop_requested:
-                        stopped = True
-                        break
-                    be, tb, ble, tbl = eval_batch(ebno_tf)
-                    bit_errors += int(be.numpy())
-                    total_bits += int(tb.numpy())
-                    block_errors += int(ble.numpy())
-                    total_blocks += int(tbl.numpy())
-                    if self._stop_requested:
-                        stopped = True
-                        break
-                    if block_errors >= target_errors:
-                        break
+                if uses_numba:
+                    while iters_done < max_iter and block_errors < target_errors:
+                        if self._stop_requested:
+                            stopped = True
+                            break
+                        b_tf, llr_tf = gen_batch_xla(ebno_tf)
+                        b_np = np.ascontiguousarray(b_tf.numpy(), dtype=np.uint8)
+                        llr_np = np.ascontiguousarray(llr_tf.numpy(), dtype=np.float32)
+                        b_hat_np = model.decode_llrs_numpy(llr_np)
+                        neq = b_np != b_hat_np
+                        bit_errors += int(np.count_nonzero(neq))
+                        total_bits += int(b_np.size)
+                        block_errors += int(np.count_nonzero(np.any(neq, axis=-1)))
+                        total_blocks += int(b_np.shape[0])
+                        iters_done += 1
+                        if self._stop_requested:
+                            stopped = True
+                            break
+                else:
+                    while iters_done < max_iter and block_errors < target_errors:
+                        if self._stop_requested:
+                            stopped = True
+                            break
+                        chunk_steps = min(chunk_batches, max_iter - iters_done)
+                        rem_target = max(1, target_errors - block_errors)
+                        stats = eval_chunk(
+                            ebno_tf,
+                            tf.constant(chunk_steps, dtype=tf.int32),
+                            tf.constant(rem_target, dtype=tf.int64),
+                        ).numpy()
+                        bit_errors += int(stats[0])
+                        total_bits += int(stats[1])
+                        block_errors += int(stats[2])
+                        total_blocks += int(stats[3])
+                        iters_done += int(stats[4])
+                        if self._stop_requested:
+                            stopped = True
+                            break
 
                 if stopped:
                     break
@@ -1664,7 +1941,7 @@ class BERSimWorker(QThread):
                         ber_vals[pt_idx + 1:] = 0.0
                         bler_vals[pt_idx + 1:] = 0.0
                         self.log_signal.emit(
-                            f"ℹ️ {display_name}: 0 errores tras {max_iter} lotes en Eb/N0 = {ebno_val:.2f} dB; "
+                            f"ℹ️ {display_name}: 0 errores tras {iters_done} lotes en Eb/N0 = {ebno_val:.2f} dB; "
                             f"finalizando barrido anticipadamente ({remaining} punto(s) superiores omitidos)."
                         )
                         self.progress_signal.emit(
@@ -1674,7 +1951,7 @@ class BERSimWorker(QThread):
                         )
                     break
         finally:
-            del eval_batch
+            del gen_batch_xla, eval_chunk
             gc.collect()
 
         if stopped:
@@ -1696,84 +1973,143 @@ class BERSimWorker(QThread):
             cb = build_common_blocks(self.p)
             ebno_dbs = np.linspace(self.p["ebno_min"], self.p["ebno_max"], self.p["ebno_rango"])
             target_errors = int(self.p.get("target_block_errors", 250))
-            max_iter = int(self.p.get("max_iter_ber", 100))
+            max_iter = int(self.p.get("max_iter_ber", DEFAULT_MAX_ITER_BER))
+
+            sim_uncoded = bool(self.p.get("sim_uncoded", True))
+            sim_polar = bool(self.p.get("sim_polar", True))
+            sim_polar_crc = bool(self.p.get("sim_polar_crc", True))
+            sim_ldpc = bool(self.p.get("sim_ldpc", True))
 
             has_valid_frozen_bits = (
                 self.ber_bits is not None
                 and len(self.ber_bits) == self.p["N"]
                 and np.all(np.isfinite(self.ber_bits))
             )
-            run_polar_crc = has_valid_frozen_bits and (self.p["K"] > cb["crc_long"])
-            total_curves = 2 + (1 if has_valid_frozen_bits else 0) + (1 if run_polar_crc else 0)
-            curve_idx = 0
-
-            # 1. Línea base sin código de canal
-            curve_idx = self._run_curve(
-                SinCodigo(self.p, cb), ebno_dbs, CURVE_UNCODED,
-                curve_idx, total_curves, target_errors=target_errors,
-                max_iter=max_iter, soft_estimates=True,
+            run_polar = sim_polar and has_valid_frozen_bits
+            run_polar_crc = sim_polar_crc and has_valid_frozen_bits and (self.p["K"] > cb["crc_long"])
+            total_curves = (
+                (1 if sim_uncoded else 0)
+                + (1 if run_polar else 0)
+                + (1 if run_polar_crc else 0)
+                + (1 if sim_ldpc else 0)
             )
-            if curve_idx is None:
-                return
-
-            # 2 y 3. Sistemas Polar y Polar + CRC
-            if has_valid_frozen_bits:
-                zero_ber_count = int(np.count_nonzero(self.ber_bits == 0.0))
-                if zero_ber_count > self.p["K"]:
-                    self.log_signal.emit(
-                        f"⚠️ Advertencia: {zero_ber_count}/{self.p['N']} bit-canales registraron BER = 0.0 "
-                        f"(supera K = {self.p['K']}), lo que indica un SNR de diseño demasiado alto. "
-                        "Los empates se resuelven determinísticamente con Polarization Weight (β = 2^(1/4))."
-                    )
-                indices_ordenados = rank_polar_bit_channels(self.ber_bits)
-                bits_congelados = indices_ordenados[-(self.p["N"] - self.p["K"]):]
-
-                curve_idx = self._run_curve(
-                    CodigoPolar(self.p, cb, bits_congelados), ebno_dbs, CURVE_POLAR,
-                    curve_idx, total_curves, target_errors=target_errors,
-                    max_iter=max_iter, log_name=f"{CURVE_POLAR} (SCL)",
-                )
-                if curve_idx is None:
-                    return
-
-                if run_polar_crc:
-                    crc_label = f"{CURVE_POLAR} + {self.p['crc_degree']}"
-                    curve_idx = self._run_curve(
-                        CodigoPolarCRC(self.p, cb, bits_congelados), ebno_dbs, crc_label,
-                        curve_idx, total_curves, target_errors=target_errors, max_iter=max_iter,
-                    )
-                    if curve_idx is None:
-                        return
-                else:
+            if total_curves == 0:
+                if sim_polar_crc and has_valid_frozen_bits and self.p["K"] <= cb["crc_long"]:
                     self.log_signal.emit(
                         f"⚠️ Omitiendo Polar + {self.p['crc_degree']}: "
                         f"K ({self.p['K']}) debe ser mayor que la longitud del CRC ({cb['crc_long']})."
                     )
-            else:
-                self.log_signal.emit(
-                    "ℹ️ No hay bits congelados compatibles cargados/generados. Se omiten las curvas Polar."
-                )
-
-            # 4. Código LDPC 5G NR (aislado por si (K, N) cae fuera del estándar 5G NR)
-            if self._stop_requested:
-                self.stopped_signal.emit()
+                else:
+                    self.log_signal.emit(
+                        "⚠️ No hay curvas ejecutables con la selección actual "
+                        "(genere o cargue bits congelados compatibles para simular Polar)."
+                    )
+                self.finished_signal.emit()
                 return
-            try:
-                codigo_ldpc = CodigoLDPC(self.p, cb)
-            except (ValueError, AssertionError) as ldpc_err:
-                self.log_signal.emit(
-                    f"⚠️ Omitiendo LDPC 5G NR para (K={self.p['K']}, N={self.p['N']}): {ldpc_err}"
-                )
-                self.progress_signal.emit(
-                    (curve_idx + 1) * len(ebno_dbs), total_curves * len(ebno_dbs), f"Omitido: {CURVE_LDPC}"
-                )
-            else:
+
+            curve_idx = 0
+
+            # 1. Línea base sin código de canal
+            if sim_uncoded:
                 curve_idx = self._run_curve(
-                    codigo_ldpc, ebno_dbs, CURVE_LDPC,
-                    curve_idx, total_curves, target_errors=target_errors, max_iter=max_iter,
+                    SinCodigo(self.p, cb), ebno_dbs, CURVE_UNCODED,
+                    curve_idx, total_curves, target_errors=target_errors,
+                    max_iter=max_iter, soft_estimates=True,
                 )
                 if curve_idx is None:
                     return
+
+            # 2 y 3. Sistemas Polar y Polar + CRC
+            if sim_polar or sim_polar_crc:
+                if has_valid_frozen_bits:
+                    zero_ber_count = int(np.count_nonzero(self.ber_bits == 0.0))
+                    if zero_ber_count > self.p["K"]:
+                        self.log_signal.emit(
+                            f"⚠️ Advertencia: {zero_ber_count}/{self.p['N']} bit-canales registraron BER = 0.0 "
+                            f"(supera K = {self.p['K']}), lo que indica un SNR de diseño demasiado alto. "
+                            "Los empates se resuelven determinísticamente con Polarization Weight (β = 2^(1/4))."
+                        )
+                    indices_ordenados = rank_polar_bit_channels(self.ber_bits)
+                    bits_congelados = indices_ordenados[-(self.p["N"] - self.p["K"]):]
+
+                    if run_polar:
+                        polar_model = CodigoPolar(self.p, cb, bits_congelados)
+                        if polar_model.use_numba_decoder:
+                            polar_mode = (
+                                "Fast-SSC Numba"
+                                if polar_model.use_sc_fastpath
+                                else f"Fast-SSCL L={self.p['list_scl']} Numba"
+                            )
+                        elif polar_model.use_sc_fastpath:
+                            polar_mode = "SC Sionna"
+                        elif polar_model.use_cpu_only:
+                            polar_mode = f"SCL L={self.p['list_scl']} Sionna, cpu_only"
+                        else:
+                            polar_mode = f"SCL L={self.p['list_scl']} Sionna"
+                        curve_idx = self._run_curve(
+                            polar_model, ebno_dbs, CURVE_POLAR,
+                            curve_idx, total_curves, target_errors=target_errors,
+                            max_iter=max_iter, log_name=f"{CURVE_POLAR} ({polar_mode})",
+                        )
+                        if curve_idx is None:
+                            return
+
+                    if sim_polar_crc:
+                        if run_polar_crc:
+                            crc_label = f"{CURVE_POLAR} + {self.p['crc_degree']}"
+                            polar_crc_model = CodigoPolarCRC(self.p, cb, bits_congelados)
+                            if polar_crc_model.use_numba_decoder:
+                                crc_mode = (
+                                    "Fast-SSC Numba"
+                                    if polar_crc_model.use_sc_fastpath
+                                    else f"Fast-SSCL L={self.p['list_scl']} + ASCL Numba"
+                                )
+                            elif polar_crc_model.use_sc_fastpath:
+                                crc_mode = "SC Sionna"
+                            elif polar_crc_model.use_hybrid_sc:
+                                crc_mode = f"CA-SCL L={self.p['list_scl']} híbrido SC"
+                            elif polar_crc_model.use_cpu_only:
+                                crc_mode = f"CA-SCL L={self.p['list_scl']}, cpu_only"
+                            else:
+                                crc_mode = f"CA-SCL L={self.p['list_scl']}"
+                            curve_idx = self._run_curve(
+                                polar_crc_model, ebno_dbs, crc_label,
+                                curve_idx, total_curves, target_errors=target_errors,
+                                max_iter=max_iter, log_name=f"{crc_label} ({crc_mode})",
+                            )
+                            if curve_idx is None:
+                                return
+                        else:
+                            self.log_signal.emit(
+                                f"⚠️ Omitiendo Polar + {self.p['crc_degree']}: "
+                                f"K ({self.p['K']}) debe ser mayor que la longitud del CRC ({cb['crc_long']})."
+                            )
+                else:
+                    self.log_signal.emit(
+                        "ℹ️ No hay bits congelados compatibles cargados/generados. Se omiten las curvas Polar."
+                    )
+
+            # 4. Código LDPC 5G NR (aislado por si (K, N) cae fuera del estándar 5G NR)
+            if sim_ldpc:
+                if self._stop_requested:
+                    self.stopped_signal.emit()
+                    return
+                try:
+                    codigo_ldpc = CodigoLDPC(self.p, cb)
+                except (ValueError, AssertionError) as ldpc_err:
+                    self.log_signal.emit(
+                        f"⚠️ Omitiendo LDPC 5G NR para (K={self.p['K']}, N={self.p['N']}): {ldpc_err}"
+                    )
+                    self.progress_signal.emit(
+                        (curve_idx + 1) * len(ebno_dbs), total_curves * len(ebno_dbs), f"Omitido: {CURVE_LDPC}"
+                    )
+                else:
+                    curve_idx = self._run_curve(
+                        codigo_ldpc, ebno_dbs, CURVE_LDPC,
+                        curve_idx, total_curves, target_errors=target_errors, max_iter=max_iter,
+                    )
+                    if curve_idx is None:
+                        return
 
             self.finished_signal.emit()
 
@@ -1831,7 +2167,9 @@ class DesignSNRWorker(QThread):
                 b = cb["datos"]([batch_size, N])
                 x = cb["mapeador"](cb["interleaver"](b))
                 llr = apply_channel_and_equalizer(x, ebno_db_tf, coderate, self.p, cb)
-                # En Sionna, LLR = ln(P(b=1|y)/P(b=0|y)), por lo que (2b - 1)*LLR > 0 en aciertos.
+                # Estimador BICM/GMI: I(B; L) = 1 - E[log2(1 + exp(-(2b - 1)*L))].
+                # En Sionna L = ln(P(b=1|y)/P(b=0|y)), por lo que (2b - 1)*L > 0 en aciertos
+                # y softplus(-aligned_llr) evalúa ln(1 + exp(-aligned_llr)) sin desbordamiento.
                 aligned_llr = (2.0 * tf.cast(b, tf.float32) - 1.0) * tf.cast(llr, tf.float32)
                 mi = 1.0 - tf.reduce_mean(tf.math.softplus(-aligned_llr) / tf.math.log(2.0))
                 b_hat = tf.cast(llr > 0.0, b.dtype)
@@ -1851,30 +2189,45 @@ class DesignSNRWorker(QThread):
                     ber_sum += float(ber_t.numpy())
                 return float(np.clip(mi_sum / num_batches, 0.0, 1.0)), ber_sum / num_batches
 
-            lo, hi = -20.0, 40.0
-            mi_lo, ber_lo = eval_snr(lo)
+            lo_min, hi_max = -20.0, 40.0
+            mi_lo, ber_lo = eval_snr(lo_min)
             if mi_lo is None:
-                self.stopped_signal.emit()
-                return
-            mi_hi, ber_hi = eval_snr(hi)
-            if mi_hi is None:
                 self.stopped_signal.emit()
                 return
 
             if mi_lo >= target_mi:
                 self.log_signal.emit(
-                    f"⚠️ Advertencia: La raíz de SNR de diseño está por debajo de {lo:.1f} dB "
-                    f"(I(W) en {lo:.1f} dB = {mi_lo:.4f} >= objetivo {target_mi:.4f})."
+                    f"⚠️ Advertencia: La raíz de SNR de diseño está por debajo de {lo_min:.1f} dB "
+                    f"(I(W) en {lo_min:.1f} dB = {mi_lo:.4f} >= objetivo {target_mi:.4f})."
                 )
-                self.finished_signal.emit(round(lo, 2), mi_lo, target_mi, ber_lo)
+                self.finished_signal.emit(round(lo_min, 2), mi_lo, target_mi, ber_lo)
                 return
 
-            if mi_hi <= target_mi:
+            # Escaneo grueso creciente antes de bisección: acota el primer cruce ascendente de I(W)
+            # incluso cuando la GMI desajustada (p. ej. ZF con CSI imperfecto) decae a SNR muy alto.
+            lo, hi = lo_min, hi_max
+            prev_snr = lo_min
+            peak_snr, peak_mi, peak_ber = lo_min, mi_lo, ber_lo
+            bracket_found = False
+            for probe_snr in (-16.0, -12.0, -8.0, -4.0, 0.0, 4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 36.0, 40.0):
+                probe_mi, probe_ber = eval_snr(probe_snr)
+                if probe_mi is None:
+                    self.stopped_signal.emit()
+                    return
+                if probe_mi > peak_mi:
+                    peak_snr, peak_mi, peak_ber = probe_snr, probe_mi, probe_ber
+                if probe_mi >= target_mi:
+                    lo, hi = prev_snr, probe_snr
+                    bracket_found = True
+                    break
+                prev_snr = probe_snr
+
+            if not bracket_found:
                 self.log_signal.emit(
-                    f"⚠️ Advertencia: La raíz de SNR de diseño está por encima de {hi:.1f} dB "
-                    f"o es inalcanzable (I(W) en {hi:.1f} dB = {mi_hi:.4f} <= objetivo {target_mi:.4f})."
+                    f"⚠️ Advertencia: No se alcanzó I(W) objetivo ({target_mi:.4f}) en [{lo_min:.1f}, {hi_max:.1f}] dB "
+                    f"(máximo observado: I(W) = {peak_mi:.4f} en {peak_snr:.1f} dB)."
                 )
-                self.finished_signal.emit(round(hi, 2), mi_hi, target_mi, ber_hi)
+                self.finished_signal.emit(round(peak_snr, 2), peak_mi, target_mi, peak_ber)
                 return
 
             best_snr, best_mi, best_ber = 0.0, 0.0, 0.5
@@ -1930,6 +2283,7 @@ class PolarSimGUI(QMainWindow):
         self.snr_worker = None
         self._pending_close = False
         self.active_mc_params = None
+        self._pending_mc_params = None
         self.active_ber_params = None
         self.ber_curves_ebno = None
         self.ber_curves_data = {}
@@ -2118,12 +2472,30 @@ class PolarSimGUI(QMainWindow):
             self.combo_scl.addItem(str(list_size), list_size)
         self.combo_scl.setCurrentText("8")
 
+        self.combo_polar_backend = QComboBox()
+        if FAST_POLAR_AVAILABLE:
+            self.combo_polar_backend.addItem("Fast-SSCL (Numba)", POLAR_BACKEND_NUMBA)
+        else:
+            self.combo_polar_backend.addItem("Fast-SSCL (Numba — no instalado)", POLAR_BACKEND_NUMBA)
+            model_be = self.combo_polar_backend.model()
+            if isinstance(model_be, QStandardItemModel):
+                item_be = model_be.item(0)
+                if item_be is not None:
+                    item_be.setEnabled(False)
+        self.combo_polar_backend.addItem("Sionna SCL (TF)", POLAR_BACKEND_SIONNA)
+        default_be_idx = self.combo_polar_backend.findData(DEFAULT_POLAR_BACKEND)
+        if default_be_idx >= 0:
+            self.combo_polar_backend.setCurrentIndex(default_be_idx)
+        self._last_polar_backend = self.combo_polar_backend.currentData()
+        self.combo_polar_backend.currentIndexChanged.connect(self.on_polar_backend_changed)
+
         self.spin_llr = self._make_double_spinbox(10.0, 5000.0, 500.0)
 
         self._add_row_with_tip(form, "Ecualizador:", self.combo_eq, TOOLTIPS["eq"])
         self._add_row_with_tip(form, "Error CSI σ_e²:", self.spin_csi_err, TOOLTIPS["csi_err"])
         self._add_row_with_tip(form, "Demapeo impulsivo:", self.combo_imp_demapper, TOOLTIPS["imp_demapper"])
         self._add_row_with_tip(form, "Tamaño de lista SCL:", self.combo_scl, TOOLTIPS["scl"])
+        self._add_row_with_tip(form, "Motor Polar SCL:", self.combo_polar_backend, TOOLTIPS["polar_backend"])
         self._add_row_with_tip(form, "Recorte de LLR:", self.spin_llr, TOOLTIPS["llr"])
         return grp
 
@@ -2169,16 +2541,39 @@ class PolarSimGUI(QMainWindow):
         return grp
 
     def _build_ber_group(self):
-        """Grupo 5: parámetros del barrido BER/BLER vs Eb/N0."""
+        """Grupo 5: parámetros del barrido BER/BLER vs Eb/N0 y selección de curvas."""
         grp = QGroupBox("5. Parámetros de Gráfica BER/BLER vs Eb/N0")
         form = QFormLayout(grp)
 
         self.spin_ebno_min = self._make_double_spinbox(-20.0, 50.0, 0.0)
         self.spin_ebno_max = self._make_double_spinbox(-20.0, 50.0, 12.0)
         self.spin_ebno_rango = self._make_spinbox(2, 100, 13)
-        self.spin_lote_ber = self._make_spinbox(10, 10000, 200)
+        self.spin_lote_ber = self._make_spinbox(10, 16384, DEFAULT_LOTE_BER, step=64 if HAS_GPU else 50)
         self.spin_target_block_errors = self._make_spinbox(10, 10000, 250, step=50)
-        self.spin_max_iter_ber = self._make_spinbox(1, 100000, 50, step=25)
+        self.spin_max_iter_ber = self._make_spinbox(1, 100000, DEFAULT_MAX_ITER_BER, step=10)
+
+        self.chk_curve_uncoded = QCheckBox("Sin código")
+        self.chk_curve_polar = QCheckBox("Polar (SCL)")
+        self.chk_curve_polar_crc = QCheckBox("Polar + CRC")
+        self.chk_curve_ldpc = QCheckBox("LDPC 5G NR")
+        for chk in (
+            self.chk_curve_uncoded,
+            self.chk_curve_polar,
+            self.chk_curve_polar_crc,
+            self.chk_curve_ldpc,
+        ):
+            chk.setChecked(True)
+            chk.setToolTip(TOOLTIPS["ber_curves"])
+
+        curves_widget = QWidget()
+        curves_grid = QGridLayout(curves_widget)
+        curves_grid.setContentsMargins(0, 2, 0, 2)
+        curves_grid.setHorizontalSpacing(10)
+        curves_grid.setVerticalSpacing(2)
+        curves_grid.addWidget(self.chk_curve_uncoded, 0, 0)
+        curves_grid.addWidget(self.chk_curve_polar, 0, 1)
+        curves_grid.addWidget(self.chk_curve_polar_crc, 1, 0)
+        curves_grid.addWidget(self.chk_curve_ldpc, 1, 1)
 
         self._add_row_with_tip(form, "Eb/N0 mín [dB]:", self.spin_ebno_min, TOOLTIPS["ebno_min"])
         self._add_row_with_tip(form, "Eb/N0 máx [dB]:", self.spin_ebno_max, TOOLTIPS["ebno_max"])
@@ -2186,6 +2581,7 @@ class PolarSimGUI(QMainWindow):
         self._add_row_with_tip(form, "Tamaño de lote BER:", self.spin_lote_ber, TOOLTIPS["lote_ber"])
         self._add_row_with_tip(form, "Errores de bloque objetivo:", self.spin_target_block_errors, TOOLTIPS["target_errors"])
         self._add_row_with_tip(form, "Máx. iteraciones por punto:", self.spin_max_iter_ber, TOOLTIPS["max_iter_ber"])
+        self._add_row_with_tip(form, "Curvas a simular:", curves_widget, TOOLTIPS["ber_curves"])
         return grp
 
     def _build_action_buttons(self):
@@ -2429,11 +2825,17 @@ class PolarSimGUI(QMainWindow):
         self.ax.grid(True, which="both", linestyle="--", alpha=0.6)
         self.fig.tight_layout()
 
+    def _effective_ci_method_label(self):
+        """Devuelve la etiqueta real del método de IC 95% (indicando fallback si falta SciPy)."""
+        if self.ci_method == "clopper_pearson" and _scipy_beta is None:
+            return "Wilson (fallback sin SciPy)"
+        return CI_METHOD_LABELS.get(self.ci_method, self.ci_method)
+
     def _current_plot_title(self, metric=None):
         """Construye el título de la gráfica según la métrica activa y los parámetros simulados."""
         m = metric or self.plot_metric
         ci_suffix = (
-            f" [IC 95%: {CI_METHOD_LABELS.get(self.ci_method, self.ci_method)}]"
+            f" [IC 95%: {self._effective_ci_method_label()}]"
             if self.ci_method != "none" else ""
         )
         if self.active_ber_params:
@@ -2452,6 +2854,8 @@ class PolarSimGUI(QMainWindow):
     def on_ci_method_changed(self):
         """Alterna la visualización de bandas de confianza al 95% (Ninguno / Wilson / Clopper-Pearson)."""
         self.ci_method = self.combo_ci_method.currentData() or "none"
+        if self.ci_method == "clopper_pearson" and _scipy_beta is None:
+            self.log("⚠️ SciPy no está disponible; se usará el intervalo de Wilson como alternativa a Clopper-Pearson.")
         self.redraw_curves()
 
     def redraw_curves(self):
@@ -2466,6 +2870,17 @@ class PolarSimGUI(QMainWindow):
         tot_key = "total_bits" if metric == "BER" else "total_blocks"
 
         if self.ber_curves_ebno is not None and curves_dict:
+            # Pre-calcula el límite inferior global de Y sobre todas las curvas para no recortar
+            # prematuramente las bandas de confianza de curvas dibujadas primero.
+            for values in curves_dict.values():
+                valid_mask = np.isfinite(values) & (values > 0.0)
+                if np.any(valid_mask):
+                    min_pos = float(np.min(values[valid_mask]))
+                    if min_pos < self.plot_min_ber:
+                        decade = 10.0 ** np.floor(np.log10(min_pos))
+                        self.plot_min_ber = max(BER_FLOOR_YLIM, decade)
+            self.ax.set_ylim([self.plot_min_ber, 1.0])
+
             crc_name = (
                 self.active_ber_params["crc_degree"]
                 if self.active_ber_params
@@ -2479,11 +2894,6 @@ class PolarSimGUI(QMainWindow):
                 valid_mask = np.isfinite(values) & (values > 0.0)
                 if not np.any(valid_mask):
                     continue
-                min_pos = float(np.min(values[valid_mask]))
-                if min_pos < self.plot_min_ber:
-                    decade = 10.0 ** np.floor(np.log10(min_pos))
-                    self.plot_min_ber = max(BER_FLOOR_YLIM, decade)
-                    self.ax.set_ylim([self.plot_min_ber, 1.0])
                 x_vals = self.ber_curves_ebno[valid_mask]
                 y_vals = values[valid_mask]
                 (line,) = self.ax.plot(
@@ -2671,6 +3081,20 @@ class PolarSimGUI(QMainWindow):
             demap_mode = self.combo_imp_demapper.currentData()
             self.spin_snr_sim.setValue(IMPULSIVE_SNR_DEFAULTS.get(demap_mode, CHANNEL_SNR_DEFAULTS["impulsive"]))
 
+    def on_polar_backend_changed(self):
+        """Ajusta lote/iteraciones BER por defecto al alternar entre Fast-SSCL (Numba) y Sionna SCL (TF)."""
+        new_backend = self.combo_polar_backend.currentData()
+        old_backend = getattr(self, "_last_polar_backend", DEFAULT_POLAR_BACKEND)
+        if new_backend == old_backend:
+            return
+        old_lote, old_iters = default_ber_batch_and_iters(old_backend, HAS_GPU)
+        new_lote, new_iters = default_ber_batch_and_iters(new_backend, HAS_GPU)
+        if hasattr(self, "spin_lote_ber") and self.spin_lote_ber.value() == old_lote:
+            self.spin_lote_ber.setValue(new_lote)
+        if hasattr(self, "spin_max_iter_ber") and self.spin_max_iter_ber.value() == old_iters:
+            self.spin_max_iter_ber.setValue(new_iters)
+        self._last_polar_backend = new_backend
+
     def on_channel_changed(self, channel_name):
         """Actualiza SNR guía, parámetros físicos habilitados y ecualizadores válidos para el canal."""
         if channel_name == "impulsive":
@@ -2725,6 +3149,7 @@ class PolarSimGUI(QMainWindow):
             "ecualizador": self.combo_eq.currentText(),
             "csi_err_var": self.spin_csi_err.value(),
             "list_scl": self.combo_scl.currentData(),
+            "polar_backend": self.combo_polar_backend.currentData(),
             "LLR_clip": self.spin_llr.value(),
             "lote_mc": self.spin_lote_mc.value(),
             "num_iter": self.spin_num_iter.value(),
@@ -2735,6 +3160,10 @@ class PolarSimGUI(QMainWindow):
             "lote_berplot": self.spin_lote_ber.value(),
             "target_block_errors": self.spin_target_block_errors.value(),
             "max_iter_ber": self.spin_max_iter_ber.value(),
+            "sim_uncoded": self.chk_curve_uncoded.isChecked(),
+            "sim_polar": self.chk_curve_polar.isChecked(),
+            "sim_polar_crc": self.chk_curve_polar_crc.isChecked(),
+            "sim_ldpc": self.chk_curve_ldpc.isChecked(),
         }
 
     def validate_parameters(self, params, mode):
@@ -2768,7 +3197,12 @@ class PolarSimGUI(QMainWindow):
             errors.append("La varianza de error CSI σ_e² debe ser >= 0.")
 
         if mode == "ber":
-            if K % bits != 0:
+            if not any(
+                params.get(k, True)
+                for k in ("sim_uncoded", "sim_polar", "sim_polar_crc", "sim_ldpc")
+            ):
+                errors.append("Seleccione al menos una curva a simular en el Grupo 5.")
+            if params.get("sim_uncoded", True) and K % bits != 0:
                 errors.append(
                     f"Para la curva de referencia Sin código, K ({K}) debe ser divisible por Bits por símbolo ({bits})."
                 )
@@ -2813,6 +3247,7 @@ class PolarSimGUI(QMainWindow):
             (completed_iters is not None and 0 <= completed_iters <= backup_num_iter)
             if is_vectorized else (0 <= saved_index <= backup_N)
         )
+        # Se permite <= backup_N por compatibilidad con respaldos previos; apply_backup_meta_to_ui recorta a N // bitsxsimb.
         coher_ok = backup_canal in NON_FADING_CHANNELS or (1 <= backup_coher <= backup_N)
 
         return (
@@ -2885,7 +3320,11 @@ class PolarSimGUI(QMainWindow):
         exact_path = f"BER_bits_backup_{N}.npz"
         if os.path.exists(exact_path):
             return exact_path, True
-        other_backups = sorted(glob.glob("BER_bits_backup_*.npz"), key=os.path.getmtime, reverse=True)
+        other_backups = sorted(
+            (p for p in glob.glob("BER_bits_backup_*.npz") if not p.endswith(".tmp.npz")),
+            key=os.path.getmtime,
+            reverse=True,
+        )
         if other_backups:
             return other_backups[0], False
         return None, True
@@ -2972,6 +3411,9 @@ class PolarSimGUI(QMainWindow):
                 loaded_bits, saved_index, saved_meta, loaded_counts, completed_iters = (
                     load_mc_backup_state(backup_file)
                 )
+                if not isinstance(saved_meta, dict):
+                    raise ValueError("meta_json no es un diccionario JSON válido.")
+                saved_total_iters = int(saved_meta.get("num_iter", params["num_iter"]))
             except Exception as exc:
                 if not same_N_backup:
                     return ("fresh", None, None, False)
@@ -2987,7 +3429,6 @@ class PolarSimGUI(QMainWindow):
                 return ("cancel", None, None, False)
 
             is_vectorized = loaded_counts is not None and completed_iters is not None
-            saved_total_iters = int(saved_meta.get("num_iter", params["num_iter"]))
             progress_label = (
                 f"iteración {completed_iters}/{saved_total_iters}"
                 if is_vectorized else f"bit-canal {saved_index}/{len(loaded_bits)}"
@@ -3103,6 +3544,19 @@ class PolarSimGUI(QMainWindow):
             if "BER bits" not in df.columns:
                 raise ValueError("El archivo CSV no contiene la columna 'BER bits'.")
 
+            # Si existe columna de índice de bit-canal, valida unicidad y ordena ascendentemente.
+            idx_col = next(
+                (c for c in ("bit_index", "index", "Bit_Index", "Índice", "Unnamed: 0") if c in df.columns),
+                None,
+            )
+            if idx_col is not None:
+                raw_idx = pd.to_numeric(df[idx_col], errors="coerce").to_numpy(dtype=np.float64)
+                if np.all(np.isfinite(raw_idx)) and np.all(raw_idx == np.floor(raw_idx)):
+                    int_idx = raw_idx.astype(np.int64)
+                    if len(np.unique(int_idx)) != len(int_idx):
+                        raise ValueError(f"La columna de índice '{idx_col}' contiene índices duplicados.")
+                    df = df.iloc[np.argsort(int_idx)].reset_index(drop=True)
+
             numeric_col = pd.to_numeric(df["BER bits"], errors="coerce")
             if numeric_col.isna().any():
                 raise ValueError("La columna 'BER bits' del CSV contiene valores vacíos o no numéricos.")
@@ -3186,7 +3640,11 @@ class PolarSimGUI(QMainWindow):
                 export_type="ber_bler_curves",
                 index=False,
                 extra_meta={
-                    "ci_method": self.ci_method,
+                    "ci_method": (
+                        "wilson_fallback_no_scipy"
+                        if self.ci_method == "clopper_pearson" and _scipy_beta is None
+                        else self.ci_method
+                    ),
                     "ber_bits_source": self.ber_bits_source or "none",
                     "device": COMPUTE_DEVICE_INFO,
                 },
@@ -3280,9 +3738,13 @@ class PolarSimGUI(QMainWindow):
         self.log("⚠️ Estimación de SNR de diseño cancelada.")
 
     def cleanup_snr_worker(self):
-        if self.snr_worker is not None:
-            self.snr_worker.deleteLater()
+        sender = self.sender()
+        if sender is None:
+            sender = self.snr_worker
+        if sender is self.snr_worker:
             self.snr_worker = None
+        if sender is not None:
+            sender.deleteLater()
 
     def _apply_resource_recommendations(self, recommendations):
         """Aplica sobre la interfaz los ajustes sugeridos por la verificación de recursos."""
@@ -3389,7 +3851,7 @@ class PolarSimGUI(QMainWindow):
         if not proceed or not self.validate_parameters(params, mode="mc"):
             return
 
-        self.active_mc_params = dict(params)
+        self._pending_mc_params = dict(params)
         self.set_simulation_running(True, mode="mc")
         total_steps = params["N"] if use_legacy else params["num_iter"]
         self.progress_bar.setRange(0, total_steps)
@@ -3420,9 +3882,13 @@ class PolarSimGUI(QMainWindow):
             self.log("⏹ Detención solicitada. Esperando a que finalice el lote actual de forma segura...")
 
     def cleanup_mc_worker(self):
-        if self.mc_worker is not None:
-            self.mc_worker.deleteLater()
+        sender = self.sender()
+        if sender is None:
+            sender = self.mc_worker
+        if sender is self.mc_worker:
             self.mc_worker = None
+        if sender is not None:
+            sender.deleteLater()
 
     def update_mc_progress(self, current, total, elapsed, eta):
         """Actualiza barra de progreso, tiempo transcurrido y ETA de Monte Carlo."""
@@ -3441,6 +3907,9 @@ class PolarSimGUI(QMainWindow):
         self.ber_bits = ber_bits
         self.ber_bits_source = filename
         self.loaded_ber_bits_meta = None
+        if self._pending_mc_params is not None:
+            self.active_mc_params = dict(self._pending_mc_params)
+            self._pending_mc_params = None
         self.update_mc_status_label()
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setRange(0, 100)
@@ -3451,6 +3920,7 @@ class PolarSimGUI(QMainWindow):
 
     def on_mc_stopped(self, completed, total, backup_path):
         """Restaura la interfaz cuando Monte Carlo se detiene por solicitud del usuario."""
+        self._pending_mc_params = None
         self.progress_bar.setFormat("%p%")
         suffix = " (respaldo guardado)" if backup_path else ""
         self.lbl_status_activity.setText(f"Monte Carlo detenido en {completed}/{total}{suffix}")
@@ -3465,7 +3935,21 @@ class PolarSimGUI(QMainWindow):
         if not self.validate_parameters(params, mode="ber"):
             return
 
-        has_matching_bits = self.ber_bits is not None and len(self.ber_bits) == params["N"]
+        has_matching_bits = (
+            self.ber_bits is not None
+            and len(self.ber_bits) == params["N"]
+            and np.all(np.isfinite(self.ber_bits))
+        )
+        if not (params.get("sim_uncoded", True) or params.get("sim_ldpc", True)) and not has_matching_bits:
+            QMessageBox.warning(
+                self,
+                "Bits Congelados Requeridos",
+                f"Las curvas seleccionadas requieren bits congelados compatibles para N={params['N']}.\n"
+                "Ejecute el paso 1 (Monte Carlo), cargue un archivo CSV BER_bits compatible o habilite "
+                "'Sin código' / 'LDPC 5G NR'.",
+            )
+            return
+
         proceed, params = self.precheck_system_resources(params, mode="ber", lock_n=has_matching_bits)
         if not proceed or not self.validate_parameters(params, mode="ber"):
             return
@@ -3503,9 +3987,13 @@ class PolarSimGUI(QMainWindow):
             self.log("⏹ Detención solicitada. Deteniendo al finalizar el lote actual...")
 
     def cleanup_ber_worker(self):
-        if self.ber_worker is not None:
-            self.ber_worker.deleteLater()
+        sender = self.sender()
+        if sender is None:
+            sender = self.ber_worker
+        if sender is self.ber_worker:
             self.ber_worker = None
+        if sender is not None:
+            sender.deleteLater()
 
     def update_ber_progress(self, current, total, status_text):
         self.progress_bar.setRange(0, max(1, total))
@@ -3544,6 +4032,12 @@ class PolarSimGUI(QMainWindow):
     def on_ber_finished(self):
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setRange(0, 100)
+        if not self.ber_curves_data:
+            self.progress_bar.setValue(0)
+            self.lbl_status_activity.setText("Sin curvas BER ejecutadas")
+            self.set_simulation_running(False)
+            self.log("⚠️ No se ejecutó ninguna curva BER/BLER válida con los parámetros seleccionados.")
+            return
         self.progress_bar.setValue(100)
         self.lbl_status_activity.setText("Simulación BER completada")
         self.set_simulation_running(False)
@@ -3557,6 +4051,7 @@ class PolarSimGUI(QMainWindow):
 
     def on_worker_error(self, err_msg, detail_tb=""):
         """Informa errores originados en los hilos y restablece el estado de la interfaz."""
+        self._pending_mc_params = None
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -3571,6 +4066,22 @@ class PolarSimGUI(QMainWindow):
     # CIERRE SEGURO DE LA VENTANA
     # -----------------------------------------------------------------
 
+    def _get_running_workers(self):
+        """Consulta dinámicamente los hilos activos actuales (evitando referencias destruidas)."""
+        active = []
+        for worker, timeout_ms in (
+            (self.mc_worker, 10000),
+            (self.ber_worker, 10000),
+            (self.snr_worker, 5000),
+        ):
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        active.append((worker, timeout_ms))
+                except RuntimeError:
+                    pass
+        return active
+
     def _on_deferred_close_check(self):
         """Completa el cierre diferido en el bucle de eventos principal al terminar los hilos activos."""
         if self._pending_close and not self.has_active_worker():
@@ -3578,15 +4089,7 @@ class PolarSimGUI(QMainWindow):
 
     def closeEvent(self, event):
         """Detiene de forma segura cualquier hilo en ejecución antes de cerrar la ventana."""
-        running_workers = [
-            (w, timeout_ms)
-            for w, timeout_ms in (
-                (self.mc_worker, 10000),
-                (self.ber_worker, 10000),
-                (self.snr_worker, 5000),
-            )
-            if w is not None and w.isRunning()
-        ]
+        running_workers = self._get_running_workers()
 
         if not running_workers:
             self._pending_close = False
@@ -3610,11 +4113,15 @@ class PolarSimGUI(QMainWindow):
             self.lbl_status_activity.setText("Deteniendo simulación activa antes de salir...")
             QApplication.processEvents()
 
+            # Re-consulta los hilos activos tras el diálogo modal y processEvents para evitar use-after-delete.
             still_running = []
-            for worker, timeout_ms in running_workers:
-                worker.request_stop()
-                if not worker.wait(timeout_ms) or worker.isRunning():
-                    still_running.append(worker)
+            for worker, timeout_ms in self._get_running_workers():
+                try:
+                    worker.request_stop()
+                    if not worker.wait(timeout_ms) or worker.isRunning():
+                        still_running.append(worker)
+                except RuntimeError:
+                    continue
         else:
             still_running = [w for w, _ in running_workers]
 
@@ -3624,8 +4131,13 @@ class PolarSimGUI(QMainWindow):
                     worker.finished.connect(
                         self._on_deferred_close_check, Qt.ConnectionType.UniqueConnection
                     )
-                except TypeError:
+                except (TypeError, RuntimeError):
                     pass
+            # Re-verifica tras conectar finished por si el hilo terminó entre wait() y connect().
+            if not self._get_running_workers():
+                self._pending_close = False
+                event.accept()
+                return
             self.lbl_status_activity.setText(
                 "Esperando finalización del kernel GPU/CPU para cerrar de forma segura..."
             )
@@ -3636,6 +4148,10 @@ class PolarSimGUI(QMainWindow):
                 "Espere unos segundos: la ventana se cerrará automáticamente de forma segura "
                 "en cuanto termine el hilo activo.",
             )
+            if not self._get_running_workers():
+                self._pending_close = False
+                event.accept()
+                return
             event.ignore()
             return
 

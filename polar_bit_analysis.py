@@ -17,6 +17,16 @@ import glob
 import os
 import sys
 
+# En entornos Conda sobre Linux, fontconfig puede no hallar su configuración por defecto.
+# Se prioriza el prefijo del entorno (sys.prefix) para evitar avisos por versión de fontconfig.
+if sys.platform.startswith("linux"):
+    for _fc_dir in (os.path.join(sys.prefix, "etc", "fonts"), "/etc/fonts"):
+        _fc_file = os.path.join(_fc_dir, "fonts.conf")
+        if os.path.isfile(_fc_file):
+            os.environ.setdefault("FONTCONFIG_FILE", _fc_file)
+            os.environ.setdefault("FONTCONFIG_PATH", _fc_dir)
+            break
+
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 import numpy as np
@@ -160,6 +170,21 @@ def deduplicate_labels(profiles):
 # 2. DESCUBRIMIENTO Y CARGA DE PERFILES BER_bits
 # =====================================================================
 
+def _dir_has_target_n(file_paths, target_n):
+    """Verifica si algún CSV candidato declara longitud N == target_n en su cabecera."""
+    target_int = int(target_n)
+    for path in file_paths:
+        try:
+            meta = read_csv_metadata(path)
+            if meta.get("export_type") != "ber_bits":
+                continue
+            if "N" in meta and int(meta["N"]) == target_int:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def discover_csv_paths(folder, pattern, target_n=None):
     """Localiza archivos CSV de BER_bits en la carpeta indicada o en directorios results_*."""
     if folder:
@@ -172,29 +197,42 @@ def discover_csv_paths(folder, pattern, target_n=None):
         search_dirs.append(".")
 
     seen_dirs = set()
+    first_nonempty = None
     for d in search_dirs:
         if d in seen_dirs or not os.path.isdir(d):
             continue
         seen_dirs.add(d)
-        matches = sorted(glob.glob(os.path.join(d, pattern)))
-        if matches:
+        matches = sorted(glob.glob(os.path.join(glob.escape(d), pattern)))
+        if not matches:
+            continue
+        if folder or target_n is None or _dir_has_target_n(matches, target_n):
             return d, matches
+        if first_nonempty is None:
+            first_nonempty = (d, matches)
+    if first_nonempty is not None:
+        return first_nonempty
     return (folder or "."), []
 
 
-def load_ber_profiles(file_paths, expected_n=None):
+def load_ber_profiles(file_paths, expected_n=None, warnings_out=None):
     """Carga y valida perfiles BER_bits en formato CSV v1 con cabecera de metadatos."""
     profiles = []
     inferred_n = expected_n
+
+    def _warn(msg):
+        if warnings_out is not None:
+            warnings_out.append(msg)
+        else:
+            print(msg)
 
     for path in file_paths:
         try:
             meta = read_csv_metadata(path)
             if not meta:
-                print(f"⚠️ Omitiendo {os.path.basename(path)}: falta la cabecera de metadatos '# clave: valor'.")
+                _warn(f"⚠️ Omitiendo {os.path.basename(path)}: falta la cabecera de metadatos '# clave: valor'.")
                 continue
             if meta.get("export_type") != "ber_bits":
-                print(
+                _warn(
                     f"ℹ️ Omitiendo {os.path.basename(path)} "
                     f"(export_type='{meta.get('export_type', 'desconocido')}')."
                 )
@@ -202,41 +240,49 @@ def load_ber_profiles(file_paths, expected_n=None):
 
             df = pd.read_csv(path, comment="#", encoding="utf-8-sig")
             if "BER bits" not in df.columns:
-                print(f"⚠️ Omitiendo {os.path.basename(path)}: falta la columna 'BER bits'.")
+                _warn(f"⚠️ Omitiendo {os.path.basename(path)}: falta la columna 'BER bits'.")
                 continue
 
             ber_series = pd.to_numeric(df["BER bits"], errors="coerce")
             idx_col = df.columns[0] if df.columns[0] != "BER bits" else None
             if idx_col is not None:
-                idx_series = pd.to_numeric(df[idx_col], errors="coerce")
-                if idx_series.isna().any():
-                    idx_series = pd.Series(np.arange(len(df), dtype=np.int64))
+                raw_idx = pd.to_numeric(df[idx_col], errors="coerce").to_numpy(dtype=np.float64)
+                if np.all(np.isfinite(raw_idx)):
+                    if not np.all(raw_idx == np.floor(raw_idx)):
+                        _warn(f"⚠️ Omitiendo {os.path.basename(path)}: columna de índice '{idx_col}' contiene valores no enteros.")
+                        continue
+                    idx_arr = raw_idx.astype(np.int64)
+                    if len(np.unique(idx_arr)) != len(idx_arr):
+                        _warn(f"⚠️ Omitiendo {os.path.basename(path)}: columna de índice '{idx_col}' contiene índices duplicados.")
+                        continue
+                else:
+                    idx_arr = np.arange(len(df), dtype=np.int64)
             else:
-                idx_series = pd.Series(np.arange(len(df), dtype=np.int64))
+                idx_arr = np.arange(len(df), dtype=np.int64)
 
-            if ber_series.isna().any() or idx_series.isna().any():
-                print(f"⚠️ Omitiendo {os.path.basename(path)}: contiene valores NaN o no numéricos.")
+            if ber_series.isna().any():
+                _warn(f"⚠️ Omitiendo {os.path.basename(path)}: contiene valores NaN o no numéricos.")
                 continue
 
             order_df = pd.DataFrame({
-                "index": idx_series.to_numpy(dtype=np.int64),
+                "index": idx_arr,
                 "ber": ber_series.to_numpy(dtype=np.float64),
             }).sort_values("index").reset_index(drop=True)
 
             n_len = len(order_df)
             if n_len < 2 or (n_len & (n_len - 1)) != 0:
-                print(f"⚠️ Omitiendo {os.path.basename(path)}: longitud {n_len} no es potencia de 2.")
+                _warn(f"⚠️ Omitiendo {os.path.basename(path)}: longitud {n_len} no es potencia de 2.")
                 continue
 
             ber_arr = order_df["ber"].to_numpy(dtype=np.float64)
             if not np.all(np.isfinite(ber_arr)) or np.any((ber_arr < 0.0) | (ber_arr > 1.0)):
-                print(f"⚠️ Omitiendo {os.path.basename(path)}: valores BER fuera de [0, 1].")
+                _warn(f"⚠️ Omitiendo {os.path.basename(path)}: valores BER fuera de [0, 1].")
                 continue
 
             if inferred_n is None:
                 inferred_n = n_len
             elif n_len != inferred_n:
-                print(
+                _warn(
                     f"⚠️ Omitiendo {os.path.basename(path)}: N={n_len} difiere del grupo analizado (N={inferred_n})."
                 )
                 continue
@@ -251,7 +297,7 @@ def load_ber_profiles(file_paths, expected_n=None):
                 "ranks": compute_rank_positions(ber_arr),
             })
         except Exception as exc:
-            print(f"⚠️ Error leyendo {os.path.basename(path)}: {exc}")
+            _warn(f"⚠️ Error leyendo {os.path.basename(path)}: {exc}")
 
     deduplicate_labels(profiles)
     return profiles, inferred_n
@@ -263,6 +309,12 @@ def load_ber_profiles(file_paths, expected_n=None):
 
 def compute_analysis_tables(profiles, n_len, k_info, include_pw_ref=True):
     """Calcula conjuntos congelados, métricas de polarización, Spearman, Jaccard y consenso."""
+    if not profiles:
+        raise ValueError("Se requiere al menos un perfil BER_bits para calcular las tablas de análisis.")
+    n_len = int(n_len)
+    k_info = int(k_info)
+    if not (1 <= k_info < n_len):
+        raise ValueError(f"K ({k_info}) debe cumplir 1 <= K < N ({n_len}).")
     n_frozen = n_len - k_info
     pw_weights = compute_polarization_weights(n_len)
     pw_order = np.argsort(-pw_weights)
@@ -289,7 +341,7 @@ def compute_analysis_tables(profiles, n_len, k_info, include_pw_ref=True):
 
         overlap_pw = len(info_set & pw_info_set)
         jaccard_pw = len(frozen_set & pw_frozen_set) / max(1, len(frozen_set | pw_frozen_set))
-        union_sum = float(np.sum(ber[info_idx]))
+        union_sum = float(np.sum(ber[info_idx]))  # Cota superior de unión de Arıkan: BLER_SC <= Σ_{i∈A} BER_i
         zero_count = int(np.count_nonzero(ber == 0.0))
         pct_good = 100.0 * float(np.mean(ber < 1e-3))
         pct_bad = 100.0 * float(np.mean(ber > 0.4))
@@ -332,7 +384,15 @@ def compute_analysis_tables(profiles, n_len, k_info, include_pw_ref=True):
     mc_ranks_arr = np.vstack([rank_columns[lbl] for lbl in mc_labels])
 
     freeze_freq = np.mean(mc_frozen_arr, axis=0)  # [0.0, 1.0] sobre los perfiles MC
-    rank_std = np.std(mc_ranks_arr, axis=0) if len(mc_labels) > 1 else np.abs(mc_ranks_arr[0] - pw_ranks).astype(float)
+    if len(mc_labels) > 1:
+        rank_std = np.std(mc_ranks_arr, axis=0)
+        rank_std_metric = "std_across_mc_profiles"
+    elif include_pw_ref:
+        rank_std = np.abs(mc_ranks_arr[0] - pw_ranks).astype(float)
+        rank_std_metric = "abs_rank_diff_vs_pw"
+    else:
+        rank_std = np.zeros(n_len, dtype=float)
+        rank_std_metric = "single_profile_zero"
     rank_min = np.min(mc_ranks_arr, axis=0)
     rank_max = np.max(mc_ranks_arr, axis=0)
 
@@ -360,6 +420,8 @@ def compute_analysis_tables(profiles, n_len, k_info, include_pw_ref=True):
         "summary_df": pd.DataFrame(summary_rows),
         "frozen_matrix_rows": frozen_matrix_rows,
         "mc_labels": mc_labels,
+        "include_pw_ref": bool(include_pw_ref),
+        "rank_std_metric": rank_std_metric,
         "pw_label": pw_label,
         "pw_weights": pw_weights,
         "pw_ranks": pw_ranks,
@@ -375,12 +437,23 @@ def compute_analysis_tables(profiles, n_len, k_info, include_pw_ref=True):
 
 
 def compute_spectrum_curve(ber, kde_grid):
-    """Calcula la densidad espectral reflejada en [0, 0.5] (KDE o histograma) para un perfil BER."""
-    if _gaussian_kde is not None and float(np.std(ber)) > 1e-9:
-        reflected = np.concatenate([-ber, ber, 1.0 - ber])
+    """Calcula la densidad espectral reflejada en [0, 0.5] (KDE o histograma) para un perfil BER.
+
+    Como los valores BER están acotados al soporte duro [0, 0.5], un KDE estándar fugaría masa
+    probabilística fuera de los bordes (subestimando los picos de polarización en 0 y 0.5).
+    Reflejar los datos en ambos extremos `[-ber, ber, 1.0 - ber]` y escalar la densidad por 3.0
+    conserva la integral unitaria sobre [0, 0.5] sin sesgo de frontera.
+    """
+    ber_arr = np.asarray(ber, dtype=np.float64)
+    if ber_arr.size == 0:
+        return np.zeros_like(kde_grid, dtype=np.float64), "hist"
+    if _gaussian_kde is not None and float(np.std(ber_arr)) > 1e-9:
+        reflected = np.concatenate([-ber_arr, ber_arr, 1.0 - ber_arr])
         kde = _gaussian_kde(reflected, bw_method=lambda obj: max(0.05, 0.35 * obj.scotts_factor()))
         return 3.0 * kde(kde_grid), "kde"
-    counts, edges = np.histogram(ber, bins=40, range=(0.0, 0.5), density=True)
+    # Acota BER ligeramente > 0.5 (ruido binomial MC) a [0, 0.5] para no descartar canales ni producir NaN.
+    ber_clipped = np.clip(ber_arr, 0.0, 0.5)
+    counts, edges = np.histogram(ber_clipped, bins=40, range=(0.0, 0.5), density=True)
     centers = 0.5 * (edges[:-1] + edges[1:])
     return np.interp(kde_grid, centers, counts), "hist"
 
@@ -480,7 +553,7 @@ def export_graphic_csvs(
     rank_max = analysis["rank_max"]
     score = (is_contested.astype(np.float64) * 1e6) + rank_std
     sorted_bits = np.argsort(-score)
-    n_show = min(int(top_n), n_len)
+    n_show = max(1, min(int(top_n), n_len))
     top_set = set(sorted_bits[:n_show].tolist())
 
     fig4_dict = {
@@ -503,7 +576,11 @@ def export_graphic_csvs(
     _write(
         f"04_transition_contested_N{n_len}_K{k_info}.csv",
         pd.DataFrame(fig4_dict), "frozen_bit_transition_contested",
-        extra_meta=[("graphic", "04_transition_contested"), ("top_contested", n_show)],
+        extra_meta=[
+            ("graphic", "04_transition_contested"),
+            ("top_contested", n_show),
+            ("rank_std_metric", analysis.get("rank_std_metric", "std_across_mc_profiles")),
+        ],
     )
     return written_paths
 
@@ -512,18 +589,22 @@ def export_graphic_csvs(
 # 4. VISUALIZACIONES ENRIQUECIDAS (4 FIGURAS MULTI-PANEL)
 # =====================================================================
 
-def _finalize_figure(fig, save_dir, filename, dpi, show, use_tight_layout=True):
-    if use_tight_layout:
-        fig.tight_layout()
-    if save_dir:
-        os.makedirs(save_dir, exist_ok=True)
-        out_path = os.path.join(save_dir, filename)
-        fig.savefig(out_path, dpi=dpi, bbox_inches="tight")
-        print(f"💾 Figura guardada: {out_path}")
-    if show:
-        plt.show()
-    else:
-        plt.close(fig)
+def _finalize_figure(fig, save_dir, filename, dpi, show, use_tight_layout=True, defer_show=False):
+    saved_ok = False
+    try:
+        if use_tight_layout:
+            fig.tight_layout()
+        if save_dir:
+            os.makedirs(save_dir, exist_ok=True)
+            out_path = os.path.join(save_dir, filename)
+            fig.savefig(out_path, dpi=dpi, bbox_inches="tight")
+            print(f"💾 Figura guardada: {out_path}")
+        saved_ok = True
+        if show and not defer_show:
+            plt.show()
+    finally:
+        if (not saved_ok) or (not show) or (show and not defer_show):
+            plt.close(fig)
 
 
 def draw_frozen_heatmap_and_consensus(fig, analysis, n_len, k_info):
@@ -578,14 +659,15 @@ def draw_frozen_heatmap_and_consensus(fig, analysis, n_len, k_info):
     )
 
 
-def plot_frozen_heatmap_and_consensus(analysis, n_len, k_info, save_dir, dpi, show):
+def plot_frozen_heatmap_and_consensus(analysis, n_len, k_info, save_dir, dpi, show, defer_show=False):
     """Figura 1 (CLI): Mapa binario de bits congelados + strip de frecuencia/consenso."""
     n_rows = len(analysis["frozen_matrix_rows"]) + 1
     fig_h = max(5.5, 2.8 + 0.45 * n_rows)
     fig = plt.figure(figsize=(15, fig_h))
     draw_frozen_heatmap_and_consensus(fig, analysis, n_len, k_info)
     _finalize_figure(
-        fig, save_dir, f"01_frozen_heatmap_N{n_len}_K{k_info}.png", dpi, show, use_tight_layout=False
+        fig, save_dir, f"01_frozen_heatmap_N{n_len}_K{k_info}.png", dpi, show,
+        use_tight_layout=False, defer_show=defer_show,
     )
 
 
@@ -653,14 +735,15 @@ def draw_similarity_matrices(fig, analysis, n_len, k_info):
     )
 
 
-def plot_similarity_matrices(analysis, n_len, k_info, save_dir, dpi, show):
+def plot_similarity_matrices(analysis, n_len, k_info, save_dir, dpi, show, defer_show=False):
     """Figura 2 (CLI): Correlación de rango de Spearman y Similitud de Jaccard."""
     n_items = len(analysis["spearman_df"])
     side = max(5.5, 1.05 * n_items + 2.5)
     fig = plt.figure(figsize=(min(18, 2 * side + 1.5), min(9, side)))
     draw_similarity_matrices(fig, analysis, n_len, k_info)
     _finalize_figure(
-        fig, save_dir, f"02_similarity_matrices_N{n_len}_K{k_info}.png", dpi, show, use_tight_layout=False
+        fig, save_dir, f"02_similarity_matrices_N{n_len}_K{k_info}.png", dpi, show,
+        use_tight_layout=False, defer_show=defer_show,
     )
 
 
@@ -691,8 +774,9 @@ def draw_polarization_profiles_and_spectrum(fig, profiles, n_len, k_info):
             ax_kde.plot(kde_grid, density, color=color, lw=1.9, label=kde_label)
             ax_kde.fill_between(kde_grid, 0.0, density, color=color, alpha=0.10)
         else:
+            ber_clipped = np.clip(np.asarray(ber, dtype=np.float64), 0.0, 0.5)
             ax_kde.hist(
-                ber, bins=40, range=(0.0, 0.5), density=True,
+                ber_clipped, bins=40, range=(0.0, 0.5), density=True,
                 histtype="step", lw=1.8, color=color, label=kde_label,
             )
 
@@ -714,12 +798,13 @@ def draw_polarization_profiles_and_spectrum(fig, profiles, n_len, k_info):
     ax_kde.legend(fontsize=8.5, loc="upper center")
 
 
-def plot_polarization_profiles_and_spectrum(profiles, n_len, k_info, save_dir, dpi, show):
+def plot_polarization_profiles_and_spectrum(profiles, n_len, k_info, save_dir, dpi, show, defer_show=False):
     """Figura 3 (CLI): Curvas ordenadas de confiabilidad (log) y espectro de polarización."""
     fig = plt.figure(figsize=(15, 5.5))
     draw_polarization_profiles_and_spectrum(fig, profiles, n_len, k_info)
     _finalize_figure(
-        fig, save_dir, f"03_polarization_profiles_N{n_len}_K{k_info}.png", dpi, show, use_tight_layout=False
+        fig, save_dir, f"03_polarization_profiles_N{n_len}_K{k_info}.png", dpi, show,
+        use_tight_layout=False, defer_show=defer_show,
     )
 
 
@@ -755,7 +840,7 @@ def draw_transition_and_contested_bits(fig, analysis, n_len, k_info, top_n=15):
     ax_pw.grid(True, linestyle="--", alpha=0.5)
     ax_pw.legend(fontsize=9, loc="upper left")
 
-    n_show = min(int(top_n), n_len)
+    n_show = max(1, min(int(top_n), n_len))
     score = (is_contested.astype(np.float64) * 1e6) + rank_std
     top_indices = np.argsort(-score)[:n_show][::-1]
 
@@ -767,12 +852,16 @@ def draw_transition_and_contested_bits(fig, analysis, n_len, k_info, top_n=15):
             ax_top.scatter([rank_min[bit_i], rank_max[bit_i]], [yi, yi], color=c, s=28, zorder=3)
             ax_top.scatter([pw_ranks[bit_i]], [yi], color="#1a202c", marker="x", s=40, zorder=4)
         subtitle = "Barras: rango [mín, máx] entre perfiles MC | × = rango 3GPP PW"
-    else:
+    elif analysis.get("include_pw_ref", True):
         for yi, bit_i in enumerate(top_indices):
             ax_top.plot([rank_min[bit_i], pw_ranks[bit_i]], [yi, yi], color="#dd6b20", lw=2.4, alpha=0.85)
             ax_top.scatter([rank_min[bit_i]], [yi], color="#2b6cb0", s=34, zorder=3, label="MC" if yi == 0 else None)
             ax_top.scatter([pw_ranks[bit_i]], [yi], color="#1a202c", marker="x", s=42, zorder=4, label="3GPP PW" if yi == 0 else None)
         subtitle = "Desplazamiento de rango: MC (●) vs. 3GPP PW (×)"
+    else:
+        for yi, bit_i in enumerate(top_indices):
+            ax_top.scatter([rank_min[bit_i]], [yi], color="#2b6cb0", s=34, zorder=3, label="MC" if yi == 0 else None)
+        subtitle = "Perfil único MC (sin referencia 3GPP PW)"
 
     ax_top.axvline(k_info, color="#2f855a", ls="--", lw=1.8, label=f"Corte K = {k_info}")
     ax_top.set_yticks(y_pos)
@@ -786,12 +875,13 @@ def draw_transition_and_contested_bits(fig, analysis, n_len, k_info, top_n=15):
     ax_top.legend(fontsize=8.5, loc="best")
 
 
-def plot_transition_and_contested_bits(analysis, n_len, k_info, save_dir, dpi, show, top_n=15):
+def plot_transition_and_contested_bits(analysis, n_len, k_info, save_dir, dpi, show, top_n=15, defer_show=False):
     """Figura 4 (CLI): Concentración del desacuerdo en torno al corte K y top bit-canales."""
     fig = plt.figure(figsize=(15, 5.5))
     draw_transition_and_contested_bits(fig, analysis, n_len, k_info, top_n=top_n)
     _finalize_figure(
-        fig, save_dir, f"04_transition_contested_N{n_len}_K{k_info}.png", dpi, show, use_tight_layout=False
+        fig, save_dir, f"04_transition_contested_N{n_len}_K{k_info}.png", dpi, show,
+        use_tight_layout=False, defer_show=defer_show,
     )
 
 
@@ -881,6 +971,12 @@ def main(argv=None):
     if args.block_length is not None and (args.block_length < 2 or (args.block_length & (args.block_length - 1)) != 0):
         print(f"❌ Error: N ({args.block_length}) debe ser una potencia de 2 >= 2.")
         return 1
+    if args.top_contested < 1:
+        print(f"❌ Error: --top-contested ({args.top_contested}) debe ser >= 1.")
+        return 1
+    if args.dpi < 1:
+        print(f"❌ Error: --dpi ({args.dpi}) debe ser >= 1.")
+        return 1
 
     used_dir, file_paths = discover_csv_paths(args.folder, args.pattern, target_n=args.block_length)
     if not file_paths:
@@ -896,7 +992,11 @@ def main(argv=None):
         print("❌ No se pudo cargar ningún perfil BER_bits válido.")
         return 1
 
-    k_info = resolve_k_info(args, n_len, profiles)
+    try:
+        k_info = resolve_k_info(args, n_len, profiles)
+    except ValueError as exc:
+        print(f"❌ Error: {exc}")
+        return 1
     n_frozen = n_len - k_info
 
     print("=" * 72)
@@ -929,12 +1029,25 @@ def main(argv=None):
         )
 
     show_figs = not args.no_show
-    plot_frozen_heatmap_and_consensus(analysis, n_len, k_info, args.save_dir, args.dpi, show_figs)
-    plot_similarity_matrices(analysis, n_len, k_info, args.save_dir, args.dpi, show_figs)
-    plot_polarization_profiles_and_spectrum(profiles, n_len, k_info, args.save_dir, args.dpi, show_figs)
-    plot_transition_and_contested_bits(
-        analysis, n_len, k_info, args.save_dir, args.dpi, show_figs, top_n=args.top_contested
-    )
+    try:
+        plot_frozen_heatmap_and_consensus(
+            analysis, n_len, k_info, args.save_dir, args.dpi, show_figs, defer_show=show_figs
+        )
+        plot_similarity_matrices(
+            analysis, n_len, k_info, args.save_dir, args.dpi, show_figs, defer_show=show_figs
+        )
+        plot_polarization_profiles_and_spectrum(
+            profiles, n_len, k_info, args.save_dir, args.dpi, show_figs, defer_show=show_figs
+        )
+        plot_transition_and_contested_bits(
+            analysis, n_len, k_info, args.save_dir, args.dpi, show_figs,
+            top_n=args.top_contested, defer_show=show_figs,
+        )
+        if show_figs:
+            plt.show()
+    finally:
+        if show_figs:
+            plt.close("all")
     return 0
 
 

@@ -69,23 +69,24 @@ Opción A — Recomendada (GPU NVIDIA o CPU dentro de WSL2):
 
 Opción B — Instalación ligera solo CPU (sin GPU NVIDIA, descarga más pequeña):
 
-    conda create -n sionna python=3.12 pyqt6 numpy=1.26.4 scipy "pandas>=2.0,<3.0" matplotlib seaborn psutil ipykernel jupyterlab -c conda-forge -y
+    conda create -n sionna python=3.12 pyqt6 "numpy>=1.26,<2.0" "numba>=0.60" scipy "pandas>=2.0,<3.0" matplotlib seaborn psutil ipykernel jupyterlab -c conda-forge -y
     conda activate sionna
-    pip install tensorflow==2.19.1 sionna==1.2.2
+    pip install "numpy>=1.26,<2.0" tensorflow==2.19.1 sionna==1.2.2
 
 
 ---------------------------------------------------------------------------
 5. Verificar el Entorno
 ---------------------------------------------------------------------------
-Ejecute una prueba rápida para confirmar que TensorFlow, Sionna y PyQt6
-cargan correctamente:
+Ejecute el script de verificación para confirmar que TensorFlow, Sionna,
+PyQt6, Numba y (si existe) su GPU NVIDIA cargan correctamente:
 
-    python -c "import tensorflow as tf, sionna, PyQt6; print('TF:', tf.__version__, '| Sionna:', sionna.__version__, '| GPUs:', tf.config.list_physical_devices('GPU'))"
+    python test_env.py
 
-- Con GPU NVIDIA: `GPUs:` debe listar `[PhysicalDevice(name='/physical_device:GPU:0', ...)]`.
-- Sin GPU NVIDIA: `GPUs:` mostrará `[]` y el simulador se ejecutará
+- Con GPU NVIDIA: `GPU Detected:` debe listar el modelo de su GPU NVIDIA.
+- Sin GPU NVIDIA: se indicará ejecución en modo CPU y el simulador se ejecutará
   automáticamente en CPU (mostrando recomendaciones para reducir carga antes
-  de simulaciones pesadas).
+  de simulaciones pesadas, aprovechando el decodificador Polar Numba Fast-SSCL
+  multinúcleo).
 
 
 ---------------------------------------------------------------------------
@@ -114,11 +115,8 @@ Solución de Problemas (Windows / WSL2)
     1. Ejecute `nvidia-smi` en la terminal de Ubuntu. Si falla, actualice el
        driver NVIDIA en Windows y ejecute `wsl --shutdown` en PowerShell.
 
-- Ejecución en Windows nativo (sin WSL2, solo CPU):
-    Instale Python 3.12 desde python.org y ejecute en PowerShell dentro de la
-    carpeta del repositorio:
-        python -m venv .venv
-        .\.venv\Scripts\Activate.ps1
-        pip install tensorflow==2.19.1 sionna==1.2.2 numpy==1.26.4 scipy "pandas>=2.0,<3.0" matplotlib seaborn PyQt6 psutil ipykernel jupyterlab
-        python polar_sim_gui.py
-    Nota: En Windows nativo, TensorFlow 2.19 se ejecuta estrictamente en CPU.
+- Ejecución en Windows nativo (sin WSL2):
+    No se recomienda ni se ofrece soporte oficial para Windows nativo sin WSL2.
+    TensorFlow 2.19 no ofrece aceleración por GPU NVIDIA en Windows nativo y el
+    software se prueba exclusivamente en Linux nativo y Windows 11 con WSL2
+    (Ubuntu). Utilice WSL2 siguiendo los pasos de esta guía.
