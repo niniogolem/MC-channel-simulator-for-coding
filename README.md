@@ -1,6 +1,6 @@
 # Monte Carlo Channel Simulator for Bit-Channel Selection in Polar Coding
 
-Wireless channel simulation platform and Monte Carlo bit-channel reliability designer for **Polar codes** (where optimal frozen bit-channel selection depends on the underlying channel). Built on **TensorFlow** and **NVIDIA Sionna**, the software is available in two versions:
+Wireless channel simulation platform and Monte Carlo bit-channel reliability designer for **Polar codes** (where optimal frozen bit-channel selection depends on the underlying channel). Built on **TensorFlow** and **NVIDIA Sionna 1.2.2**, the platform includes:
 
 - **Desktop GUI (`polar_sim_gui.py`):** Full PyQt6 graphical interface (in Spanish) for configuring parameters, running Monte Carlo designs, simulating BER/BLER curves and exporting self-documenting CSV datasets without editing code.
 - **Jupyter Lab Notebook (`polar_sim_lab.ipynb`):** Interactive step-by-step notebook version (with Google Colab support) for research, prototyping, and custom experiments.
@@ -17,8 +17,8 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
   - **Rice** — Multipath fading with LOS component ($K$-factor)
   - **Lognormal** — Slow shadowing ($\sigma$)
   - **Suzuki** — Composite Rayleigh × Lognormal (fast + slow fading)
-  - **Nakagami-$m$** — Generalized fading ($m \ge 0.5$)
-  - **Shadowed-Rician** — Satellite LMS / 5G NTN model (Nakagami-$m$ shadowed LOS + Rayleigh NLOS)
+  - **Nakagami-m** — Generalized fading ($m \ge 0.5$)
+  - **Shadowed-Rician** — Satellite LMS / 5G NTN model (Nakagami-m shadowed LOS + Rayleigh NLOS)
   - **Impulsive** — Bernoulli–Gaussian impulsive noise mixture (normalized to total noise power $N_0$)
 - **Coherence block control:** Configurable sub-block fading in symbols (default `max(1, (N // bitsxsimb) // 16)`) or one-click **flat fading (`bloq_coher = N // bitsxsimb`)** across the entire codeword.
 - **Equalizers & Imperfect CSI:** `MMSE` (Wiener/LMMSE shrinkage removing LS amplitude bias under imperfect CSI $\sigma_e^2 > 0$), `ZF`, and `no_eq`.
@@ -38,11 +38,11 @@ Wireless channel simulation platform and Monte Carlo bit-channel reliability des
 
 ### Channel Simulator & BER/BLER Designer (`polar_sim_gui.py`)
 
-**AWGN channel comparison ($N=512, K=256$, BPSK, Fast-SSCL Numba $L=8$ + CRC24A vs. 5G NR LDPC):**
+**AWGN channel comparison (N=512, K=256, BPSK, Fast-SSCL Numba L=8 + CRC24A vs. 5G NR LDPC):**
 
 ![Polar Simulator GUI — AWGN BER comparison](resources/assets/Screenshot_20261129_093102.png)
 
-**Nakagami-$m$ fading comparison ($N=512, K=256$, QPSK, $m=1.5$, MMSE equalizer, Fast-SSCL Numba $L=8$ + CRC16 vs. 5G NR LDPC):**
+**Nakagami-m fading comparison (N=512, K=256, QPSK, m=1.5, MMSE equalizer, Fast-SSCL Numba L=8 + CRC16 vs. 5G NR LDPC):**
 
 ![Polar Simulator GUI — Nakagami-m MMSE BER comparison](resources/assets/Screenshot_20261129_093213.png)
 

@@ -788,15 +788,22 @@ def assess_system_resources(params, mode, has_gpu=HAS_GPU, mem_info=None, cpu_co
     return warnings, recommendations, summary
 
 
-def default_ber_bits_csv_path(params, n_len=None):
-    """Construye la ruta estándar para guardar los resultados CSV de BER_bits."""
+def default_ber_bits_csv_path(params, n_len=None, avoid_overwrite=True):
+    """Construye la ruta estándar para guardar los resultados CSV de BER_bits (sin sobrescribir existentes)."""
     N = int(n_len) if n_len is not None else int(params["N"])
     fecha = datetime.now().strftime("%y%m%d")
-    filename = (
+    stem = (
         f"{fecha}_{params['canal']}_{params['ecualizador']}_{params['snr_simulacion']}SNR_"
-        f"BER_bits_{N}_{params['K']}_{params['num_iter']}iter.csv"
+        f"BER_bits_{N}_{params['K']}_{params['num_iter']}iter"
     )
-    return os.path.join(f"results_{N}", filename)
+    out_dir = f"results_{N}"
+    candidate = os.path.join(out_dir, f"{stem}.csv")
+    if avoid_overwrite and os.path.exists(candidate):
+        suffix = 2
+        while os.path.exists(os.path.join(out_dir, f"{stem}_{suffix}.csv")):
+            suffix += 1
+        candidate = os.path.join(out_dir, f"{stem}_{suffix}.csv")
+    return candidate
 
 
 def default_ber_curves_csv_path(params):
@@ -2277,13 +2284,10 @@ class PolarSimGUI(QMainWindow):
 
         self.ber_bits = None
         self.ber_bits_source = ""
-        self.loaded_ber_bits_meta = None
         self.mc_worker = None
         self.ber_worker = None
         self.snr_worker = None
         self._pending_close = False
-        self.active_mc_params = None
-        self._pending_mc_params = None
         self.active_ber_params = None
         self.ber_curves_ebno = None
         self.ber_curves_data = {}
@@ -2594,16 +2598,12 @@ class PolarSimGUI(QMainWindow):
         self.btn_stop_mc.setEnabled(False)
         self.btn_stop_mc.clicked.connect(self.stop_monte_carlo)
 
-        mc_csv_row = QHBoxLayout()
         self.btn_load_csv = QPushButton("📂 Cargar CSV BER_bits...")
+        self.btn_load_csv.setToolTip(
+            "Cargar un perfil BER_bits previamente generado en formato CSV v1 "
+            "(los nuevos cálculos Monte Carlo se guardan automáticamente al finalizar)."
+        )
         self.btn_load_csv.clicked.connect(self.load_ber_bits_csv)
-
-        self.btn_save_mc_csv = QPushButton("💾 Guardar CSV BER_bits...")
-        self.btn_save_mc_csv.setEnabled(False)
-        self.btn_save_mc_csv.setToolTip("Guardar los resultados actuales de BER_bits en un nuevo archivo CSV.")
-        self.btn_save_mc_csv.clicked.connect(self.save_ber_bits_csv)
-        mc_csv_row.addWidget(self.btn_load_csv)
-        mc_csv_row.addWidget(self.btn_save_mc_csv)
 
         self.btn_run_ber = self._styled_button(
             "📈 2. Simular y Graficar Curvas BER", "#5cb85c", self.start_ber_simulation
@@ -2621,7 +2621,7 @@ class PolarSimGUI(QMainWindow):
 
         btn_layout.addWidget(self.btn_run_mc)
         btn_layout.addWidget(self.btn_stop_mc)
-        btn_layout.addLayout(mc_csv_row)
+        btn_layout.addWidget(self.btn_load_csv)
         btn_layout.addWidget(self.btn_run_ber)
         btn_layout.addWidget(self.btn_stop_ber)
         btn_layout.addWidget(self.btn_save_ber_csv)
@@ -2986,7 +2986,6 @@ class PolarSimGUI(QMainWindow):
         self.btn_run_mc.setEnabled(not running)
         self.btn_run_ber.setEnabled(not running)
         self.btn_load_csv.setEnabled(not running)
-        self.btn_save_mc_csv.setEnabled((not running) and (self.ber_bits is not None))
         self.btn_save_ber_csv.setEnabled((not running) and bool(self.ber_curves_data))
 
         self.btn_stop_mc.setEnabled(running and mode == "mc")
@@ -3482,50 +3481,6 @@ class PolarSimGUI(QMainWindow):
             os.makedirs(parent_dir, exist_ok=True)
         return file_path
 
-    def save_ber_bits_csv(self):
-        """Guarda el vector BER_bits actual en un archivo CSV elegido por el usuario."""
-        if self.ber_bits is None:
-            QMessageBox.information(
-                self, "Sin Datos para Guardar", "Ejecute Monte Carlo o cargue un CSV de BER_bits primero."
-            )
-            return
-
-        if self.active_mc_params is not None:
-            p = self.active_mc_params
-            default_path = default_ber_bits_csv_path(p, len(self.ber_bits))
-            extra_meta = {"device": COMPUTE_DEVICE_INFO}
-        else:
-            p = {}
-            default_path = self.ber_bits_source or default_ber_bits_csv_path(
-                self.gather_parameters(), len(self.ber_bits)
-            )
-            extra_meta = {}
-            if self.loaded_ber_bits_meta:
-                for k_m, v_m in self.loaded_ber_bits_meta.items():
-                    if k_m not in ("export_type", "exported_at", "source"):
-                        extra_meta[k_m] = v_m
-            if "N" not in extra_meta:
-                extra_meta["N"] = len(self.ber_bits)
-            if self.ber_bits_source:
-                extra_meta["loaded_from"] = self.ber_bits_source
-        try:
-            file_path = self._prompt_csv_save_path("Guardar archivo CSV de BER_bits", default_path)
-            if not file_path:
-                return
-            write_csv_with_metadata(
-                file_path,
-                pd.DataFrame({"BER bits": self.ber_bits}),
-                p,
-                export_type="ber_bits",
-                index=True,
-                extra_meta=extra_meta,
-            )
-            self.ber_bits_source = file_path
-            self.update_mc_status_label()
-            self.log(f"💾 CSV de BER_bits guardado (con metadatos) en: {file_path}")
-        except Exception as exc:
-            QMessageBox.critical(self, "Error al Guardar CSV", str(exc))
-
     def load_ber_bits_csv(self):
         """Carga y valida desde CSV un perfil previamente generado de BER por bit-canal."""
         file_path, _ = QFileDialog.getOpenFileName(
@@ -3587,9 +3542,6 @@ class PolarSimGUI(QMainWindow):
 
             self.ber_bits = loaded_bits
             self.ber_bits_source = file_path
-            self.active_mc_params = None
-            self.loaded_ber_bits_meta = dict(csv_meta)
-            self.btn_save_mc_csv.setEnabled(True)
             self.update_mc_status_label()
             summary_keys = [k for k in ("canal", "ecualizador", "snr_simulacion_db", "bitsxsimb") if k in csv_meta]
             meta_info = (
@@ -3851,7 +3803,6 @@ class PolarSimGUI(QMainWindow):
         if not proceed or not self.validate_parameters(params, mode="mc"):
             return
 
-        self._pending_mc_params = dict(params)
         self.set_simulation_running(True, mode="mc")
         total_steps = params["N"] if use_legacy else params["num_iter"]
         self.progress_bar.setRange(0, total_steps)
@@ -3906,10 +3857,6 @@ class PolarSimGUI(QMainWindow):
         """Registra los resultados completados de Monte Carlo y restaura los controles."""
         self.ber_bits = ber_bits
         self.ber_bits_source = filename
-        self.loaded_ber_bits_meta = None
-        if self._pending_mc_params is not None:
-            self.active_mc_params = dict(self._pending_mc_params)
-            self._pending_mc_params = None
         self.update_mc_status_label()
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setRange(0, 100)
@@ -3920,7 +3867,6 @@ class PolarSimGUI(QMainWindow):
 
     def on_mc_stopped(self, completed, total, backup_path):
         """Restaura la interfaz cuando Monte Carlo se detiene por solicitud del usuario."""
-        self._pending_mc_params = None
         self.progress_bar.setFormat("%p%")
         suffix = " (respaldo guardado)" if backup_path else ""
         self.lbl_status_activity.setText(f"Monte Carlo detenido en {completed}/{total}{suffix}")
@@ -4051,7 +3997,6 @@ class PolarSimGUI(QMainWindow):
 
     def on_worker_error(self, err_msg, detail_tb=""):
         """Informa errores originados en los hilos y restablece el estado de la interfaz."""
-        self._pending_mc_params = None
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
