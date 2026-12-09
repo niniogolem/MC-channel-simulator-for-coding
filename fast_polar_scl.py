@@ -226,6 +226,44 @@ def _inverse_polar_extract_info(
         out_info[j] = u_tmp[info_pos[j]]
 
 
+# Precomputed L1-cache lookup table for the Jacobi box-plus correction ln(1 + exp(-x)) on x in [0, 16].
+# Linear interpolation over 512 intervals (dx = 1/32) yields max absolute error < 3e-5 (< 1e-4 dB)
+# while avoiding transcendental exp/log1p calls in the inner OP_F loop.
+_JACOBI_LUT_MAX = np.float32(16.0)
+_JACOBI_LUT_SCALE = np.float32(32.0)
+_JACOBI_LUT_SIZE = 512
+_JACOBI_LUT = np.log1p(
+    np.exp(-np.linspace(0.0, 16.0, _JACOBI_LUT_SIZE + 1, dtype=np.float64))
+).astype(np.float32)
+
+
+@njit(inline="always", cache=True)
+def _jacobi_corr(x: np.float32) -> np.float32:
+    """Fast L1-cache piecewise-linear lookup for ln(1 + exp(-x)) with x >= 0."""
+    if x >= _JACOBI_LUT_MAX:
+        return np.float32(0.0)
+    scaled = x * _JACOBI_LUT_SCALE
+    idx = int(scaled)
+    if idx >= _JACOBI_LUT_SIZE:
+        return np.float32(0.0)
+    frac = scaled - np.float32(idx)
+    return _JACOBI_LUT[idx] + frac * (_JACOBI_LUT[idx + 1] - _JACOBI_LUT[idx])
+
+
+@njit(inline="always", cache=True)
+def _boxplus_f(a: np.float32, b: np.float32) -> np.float32:
+    """Exact log-domain box-plus f(a, b) with Jacobi correction (no min-sum overestimation)."""
+    abs_a = -a if a < np.float32(0.0) else a
+    abs_b = -b if b < np.float32(0.0) else b
+    m = abs_a if abs_a < abs_b else abs_b
+    res = -m if ((a < np.float32(0.0)) != (b < np.float32(0.0))) else m
+    s = a + b
+    abs_s = -s if s < np.float32(0.0) else s
+    d = a - b
+    abs_d = -d if d < np.float32(0.0) else d
+    return res + _jacobi_corr(abs_s) - _jacobi_corr(abs_d)
+
+
 @njit(inline="always", cache=True)
 def _sanitize_arikan_llr(llr_sionna_val: np.float32, max_llr: np.float32) -> np.float32:
     """Negate Sionna LLR to Arikan convention and clamp NaN/±inf/extreme magnitudes."""
@@ -408,15 +446,7 @@ def _decode_frame_fast_ssc(
             p_llr = llr_len - (2 << st)
             c_llr = llr_len - (2 << (st - 1))
             for i in range(half):
-                a = llr[p_llr + i]
-                b = llr[p_llr + half + i]
-                abs_a = -a if a < np.float32(0.0) else a
-                abs_b = -b if b < np.float32(0.0) else b
-                m = abs_a if abs_a < abs_b else abs_b
-                if (a < np.float32(0.0)) != (b < np.float32(0.0)):
-                    llr[c_llr + i] = -m
-                else:
-                    llr[c_llr + i] = m
+                llr[c_llr + i] = _boxplus_f(llr[p_llr + i], llr[p_llr + half + i])
 
         elif op == OP_G:
             half = ln >> 1
@@ -543,15 +573,7 @@ def _decode_frame_fast_sscl(
             c_llr = llr_len - (2 << (st - 1))
             for p in range(num_active):
                 for i in range(half):
-                    a = llr[p, p_llr + i]
-                    b = llr[p, p_llr + half + i]
-                    abs_a = -a if a < np.float32(0.0) else a
-                    abs_b = -b if b < np.float32(0.0) else b
-                    m = abs_a if abs_a < abs_b else abs_b
-                    if (a < np.float32(0.0)) != (b < np.float32(0.0)):
-                        llr[p, c_llr + i] = -m
-                    else:
-                        llr[p, c_llr + i] = m
+                    llr[p, c_llr + i] = _boxplus_f(llr[p, p_llr + i], llr[p, p_llr + half + i])
 
         elif op == OP_G:
             half = ln >> 1
@@ -579,6 +601,7 @@ def _decode_frame_fast_sscl(
                     beta[p, b_dst + half + i] = br
 
         elif op == OP_RATE0:
+            # Exact log-domain PM identity: sum_leaves ln(1 + e^{-(1-2u)a_leaf}) == sum_i ln(1 + e^{-a_i}).
             src = llr_len - (2 << st)
             b_dst = 2 * ((1 << st) - 1) + sd * ln
             for p in range(num_active):
@@ -587,7 +610,10 @@ def _decode_frame_fast_sscl(
                     beta[p, b_dst + i] = np.uint8(0)
                     v = llr[p, src + i]
                     if v < np.float32(0.0):
-                        pen -= v
+                        av = -v
+                        pen += av + _jacobi_corr(av)
+                    else:
+                        pen += _jacobi_corr(v)
                 pm[p] += pen
 
         elif op == OP_REP:
@@ -599,9 +625,14 @@ def _decode_frame_fast_sscl(
                 for i in range(ln):
                     v = llr[p, src + i]
                     if v < np.float32(0.0):
-                        pen0 -= v
+                        av = -v
+                        base = _jacobi_corr(av)
+                        pen0 += av + base
+                        pen1 += base
                     else:
-                        pen1 += v
+                        base = _jacobi_corr(v)
+                        pen0 += base
+                        pen1 += v + base
                 cand_pm[2 * p] = pm[p] + pen0
                 cand_pm[2 * p + 1] = pm[p] + pen1
 
@@ -642,10 +673,16 @@ def _decode_frame_fast_sscl(
             k_flips = (list_size - 1) if (list_size - 1) < ln else ln
 
             for p in range(num_active):
+                base_pen = np.float32(0.0)
                 for i in range(ln):
-                    beta[p, b_dst + i] = (
-                        np.uint8(1) if llr[p, src + i] < np.float32(0.0) else np.uint8(0)
-                    )
+                    v = llr[p, src + i]
+                    if v < np.float32(0.0):
+                        beta[p, b_dst + i] = np.uint8(1)
+                        base_pen += _jacobi_corr(-v)
+                    else:
+                        beta[p, b_dst + i] = np.uint8(0)
+                        base_pen += _jacobi_corr(v)
+                pm[p] += base_pen
                 if k_flips > 0:
                     _find_least_reliable(llr[p], src, ln, k_flips, node_idx[p], node_abs[p])
 
@@ -695,10 +732,18 @@ def _decode_frame_fast_sscl(
 
             for p in range(num_active):
                 parity = np.uint8(0)
+                base_pen = np.float32(0.0)
                 for i in range(ln):
-                    hd = np.uint8(1) if llr[p, src + i] < np.float32(0.0) else np.uint8(0)
+                    v = llr[p, src + i]
+                    if v < np.float32(0.0):
+                        hd = np.uint8(1)
+                        base_pen += _jacobi_corr(-v)
+                    else:
+                        hd = np.uint8(0)
+                        base_pen += _jacobi_corr(v)
                     beta[p, b_dst + i] = hd
                     parity ^= hd
+                pm[p] += base_pen
                 _find_least_reliable(llr[p], src, ln, k_pick, node_idx[p], node_abs[p])
                 if parity != 0:
                     i0 = node_idx[p, 0]

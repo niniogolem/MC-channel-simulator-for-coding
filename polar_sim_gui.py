@@ -1043,22 +1043,81 @@ def zf(y, h, no, eps=1e-12):
 
 
 @tf.function(jit_compile=True)
-def mmse(y, h, no, csi_err_var=0.0, eps=1e-12):
-    """Ecualizador LMMSE con contracción de Wiener: corrige sesgo LS y recalibra N0_eff.
+def _estimate_lmmse_channel(h, csi_err_var, is_lognormal=False, sigma_db=0.0, is_real_mod=False):
+    """Calcula el estimador LMMSE del canal y su varianza residual efectiva (h_lmmse, sigma_tilde_sq).
 
-    Dado h_hat = h + e_h con E[|h|^2] = 1 y E[|e_h|^2] = sigma_e^2, el estimador LMMSE
-    del canal es h_LMMSE = rho * h_hat con rho = 1 / (1 + sigma_e^2) y varianza residual
-    sigma_tilde^2 = sigma_e^2 * rho. Al compensar fase/escala sobre h_LMMSE, el ruido
-    efectivo post-ecualización incorpora el término residual: N0_eff = (N0 + sigma_tilde^2) / |h_LMMSE|^2.
+    - Canales circulares de media cero (Rayleigh, Rice, Suzuki, Nakagami-m, Shadowed-Rician):
+      h_LMMSE = rho * h_hat, rho = 1 / (1 + sigma_e^2), sigma_tilde^2 = sigma_e^2 * rho.
+    - Canal Log-Normal (ganancia real positiva h = e^Z con media mu_a = exp(-sigma_ln^2/2)):
+      descarta el ruido imaginario puro Im(h_hat) y aplica LMMSE afín sobre el eje real con
+      varianza de error sigma_e^2 / 2, reduciendo el MSE en más de 2x respecto al estimador circular.
     """
     sigma_e_sq = tf.maximum(tf.cast(csi_err_var, tf.float32), 0.0)
+    if is_lognormal:
+        sigma_ln = tf.cast(tf.math.log(10.0) / 20.0 * tf.cast(sigma_db, tf.float32), tf.float32)
+        mu_a = tf.exp(-0.5 * tf.square(sigma_ln))
+        var_a = tf.maximum(1.0 - tf.square(mu_a), 0.0)
+        sigma_e_r = 0.5 * sigma_e_sq
+        denom = tf.maximum(var_a + sigma_e_r, 1e-12)
+        g_r = tf.where(sigma_e_sq > 0.0, var_a / denom, tf.ones_like(var_a))
+        h_re = tf.where(
+            sigma_e_sq > 0.0,
+            mu_a + g_r * (tf.math.real(h) - mu_a),
+            tf.math.real(h),
+        )
+        h_lmmse = tf.complex(h_re, tf.zeros_like(h_re))
+        sigma_tilde_r = tf.where(sigma_e_sq > 0.0, var_a * sigma_e_r / denom, tf.zeros_like(sigma_e_sq))
+        # Para BPSK (eje real puro), el ruido real equivale a 2*sigma_tilde_r en varianza compleja N0_eff.
+        sigma_tilde_sq = (2.0 * sigma_tilde_r) if is_real_mod else sigma_tilde_r
+        return h_lmmse, sigma_tilde_sq
+
     rho = 1.0 / (1.0 + sigma_e_sq)
     h_lmmse = tf.cast(rho, tf.complex64) * h
     sigma_tilde_sq = sigma_e_sq * rho
+    return h_lmmse, sigma_tilde_sq
+
+
+@tf.function(jit_compile=True)
+def mmse(y, h, no, csi_err_var=0.0, eps=1e-12, is_lognormal=False, sigma_db=0.0, is_real_mod=False):
+    """Ecualizador LMMSE con contracción de Wiener (o afín real en Log-Normal) y recalibración N0_eff."""
+    h_lmmse, sigma_tilde_sq = _estimate_lmmse_channel(
+        h, csi_err_var, is_lognormal=is_lognormal, sigma_db=sigma_db, is_real_mod=is_real_mod
+    )
     h2 = tf.maximum(tf.math.square(tf.abs(h_lmmse)), eps)
     x_hat = y * tf.math.conj(h_lmmse) / tf.cast(h2, tf.complex64)
     no_eff = (no + sigma_tilde_sq) / h2
     return x_hat, no_eff
+
+
+@tf.function(jit_compile=True)
+def demap_imperfect_csi_app(y, h_lmmse, constellation_points, bit_masks_1, bit_masks_0, no, sigma_tilde_sq):
+    """Demapeador APP exacto bajo CSI imperfecto para constelaciones de envolvente no constante (p. ej. 16-QAM).
+
+    Evalúa la verosimilitud condicional exacta y | (x = s, h_obs) ~ CN(h_LMMSE * s, N0 + sigma_tilde^2 * |s|^2),
+    conservando la dependencia con |s|^2 y el término de normalización -ln(N0 + sigma_tilde^2 * |s|^2).
+    """
+    eps = tf.constant(1e-12, dtype=tf.float32)
+    pts = tf.cast(constellation_points, tf.complex64)
+    pts_pow = tf.math.square(tf.math.real(pts)) + tf.math.square(tf.math.imag(pts))
+    var_s = tf.maximum(tf.cast(no, tf.float32) + tf.cast(sigma_tilde_sq, tf.float32) * pts_pow, eps)
+
+    diff = (
+        tf.expand_dims(tf.cast(y, tf.complex64), axis=-1)
+        - tf.expand_dims(tf.cast(h_lmmse, tf.complex64), axis=-1) * pts
+    )
+    dist_sq = tf.math.square(tf.math.real(diff)) + tf.math.square(tf.math.imag(diff))
+    log_p_y_s = -tf.math.log(var_s) - dist_sq / var_s
+
+    log_p_exp = tf.expand_dims(log_p_y_s, axis=-2)
+    neg_inf = tf.constant(-np.inf, dtype=tf.float32)
+    log_p_1 = tf.where(bit_masks_1, log_p_exp, neg_inf)
+    log_p_0 = tf.where(bit_masks_0, log_p_exp, neg_inf)
+    llr_sym = tf.math.reduce_logsumexp(log_p_1, axis=-1) - tf.math.reduce_logsumexp(log_p_0, axis=-1)
+    llr_sym = tf.where(tf.math.is_finite(llr_sym), llr_sym, tf.zeros_like(llr_sym))
+
+    num_bits_per_sym = tf.shape(bit_masks_1)[0]
+    out_shape = tf.concat([tf.shape(y)[:-1], [tf.shape(y)[-1] * num_bits_per_sym]], axis=0)
+    return tf.reshape(llr_sym, out_shape)
 
 
 def build_constellation_bit_masks(num_bits_per_symbol):
@@ -1143,30 +1202,62 @@ def apply_channel_and_equalizer(x, ebno_db, coderate, params, common_blocks):
     )
 
     eq = params["ecualizador"]
-    if eq == "no_eq":
-        x_hat, no_eff = sin_ecualizar(y, h_obs, no)
-    elif eq == "zf":
-        x_hat, no_eff = zf(y, h_obs, no)
-    elif eq == "mmse":
-        x_hat, no_eff = mmse(y, h_obs, no, csi_err_var=tf.constant(csi_err, tf.float32))
-    else:
-        raise ValueError(f"Ecualizador inválido: {eq}")
+    is_lognormal = (c == "lognormal")
+    is_real_mod = int(params["bitsxsimb"]) == 1
+    sigma_db_val = float(params.get("sigma_db", 6.0))
 
-    if c == "impulsive" and params.get("imp_demapper", "mixture") == "mixture":
-        p_tf = tf.cast(params["imp_prob"], tf.float32)
-        gamma_tf = tf.cast(params["imp_gamma"], tf.float32)
-        no_bg = tf.cast(no_eff, tf.float32) / (1.0 + p_tf * gamma_tf)
-        raw_llr = demap_impulsive_mixture(
-            x_hat,
+    if eq == "mmse" and csi_err > 0.0 and int(params["bitsxsimb"]) > 2 and c != "impulsive":
+        # En QAM de envolvente no constante (p. ej. 16-QAM) con CSI imperfecto, la varianza residual
+        # sigma_tilde^2 * |s|^2 depende del símbolo s; usa demapeo APP condicional exacto.
+        h_lmmse, sigma_tilde_sq = _estimate_lmmse_channel(
+            h_obs,
+            tf.constant(csi_err, tf.float32),
+            is_lognormal=is_lognormal,
+            sigma_db=tf.constant(sigma_db_val, tf.float32),
+            is_real_mod=False,
+        )
+        raw_llr = demap_imperfect_csi_app(
+            y,
+            h_lmmse,
             common_blocks["constellation_points"],
             common_blocks["bit_masks_1"],
             common_blocks["bit_masks_0"],
-            no_bg,
-            p_tf,
-            gamma_tf,
+            no,
+            sigma_tilde_sq,
         )
     else:
-        raw_llr = common_blocks["demapeador"](x_hat, no_eff)
+        if eq == "no_eq":
+            x_hat, no_eff = sin_ecualizar(y, h_obs, no)
+        elif eq == "zf":
+            x_hat, no_eff = zf(y, h_obs, no)
+        elif eq == "mmse":
+            x_hat, no_eff = mmse(
+                y,
+                h_obs,
+                no,
+                csi_err_var=tf.constant(csi_err, tf.float32),
+                is_lognormal=is_lognormal,
+                sigma_db=tf.constant(sigma_db_val, tf.float32),
+                is_real_mod=is_real_mod,
+            )
+        else:
+            raise ValueError(f"Ecualizador inválido: {eq}")
+
+        if c == "impulsive" and params.get("imp_demapper", "mixture") == "mixture":
+            p_tf = tf.cast(params["imp_prob"], tf.float32)
+            gamma_tf = tf.cast(params["imp_gamma"], tf.float32)
+            no_bg = tf.cast(no_eff, tf.float32) / (1.0 + p_tf * gamma_tf)
+            raw_llr = demap_impulsive_mixture(
+                x_hat,
+                common_blocks["constellation_points"],
+                common_blocks["bit_masks_1"],
+                common_blocks["bit_masks_0"],
+                no_bg,
+                p_tf,
+                gamma_tf,
+            )
+        else:
+            raw_llr = common_blocks["demapeador"](x_hat, no_eff)
 
     llr_clip = float(params["LLR_clip"])
     llr_prev = tf.clip_by_value(raw_llr, -llr_clip, llr_clip)
@@ -1752,6 +1843,11 @@ class MonteCarloWorker(QThread):
             backup_file = f"BER_bits_backup_{N}.npz"
 
             if self.use_legacy_loop:
+                if int(self.p["bitsxsimb"]) > 1:
+                    raise ValueError(
+                        "El modo legado por bit-canal solo soporta BPSK (bitsxsimb=1); "
+                        "use el motor vectorizado Genie-Aided SC para QPSK/16-QAM."
+                    )
                 BER_bits = self._run_legacy_loop(cb, N, snr_sim, coderate_sim, backup_file)
             else:
                 BER_bits = self._run_vectorized_genie_sc(cb, N, snr_sim, coderate_sim, backup_file)
@@ -3793,6 +3889,15 @@ class PolarSimGUI(QMainWindow):
 
         resume_flag = action in ("resume", "update_and_resume")
         use_legacy = resume_flag and is_legacy_backup
+        if use_legacy and int(params["bitsxsimb"]) > 1:
+            QMessageBox.warning(
+                self,
+                "Respaldo Legado Incompatible con QAM",
+                "El respaldo legado (por bit-canal) solo soporta BPSK (1 bit/símbolo) porque congelar "
+                "N-1 bits a 0 introduce sesgo de energía en constelaciones QPSK/16-QAM.\n\n"
+                "Descarte el respaldo e inicie desde cero con el motor vectorizado Genie-Aided SC.",
+            )
+            return
         proceed, params = self.precheck_system_resources(
             params,
             mode="mc",

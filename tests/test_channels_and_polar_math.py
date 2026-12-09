@@ -163,17 +163,59 @@ def check_4_equalizers_and_impulsive_demapper() -> None:
     assert max_diff < 1e-4, f"Perfect CSI MMSE vs ZF diff too large: {max_diff}"
     print(f"  [PASS] Perfect CSI (sigma_e^2=0, 16-QAM): MMSE == ZF (max |diff| = {max_diff:.2e}).", flush=True)
 
-    # 4B. Imperfect CSI (sigma_e^2 = 0.08, 16-QAM Rayleigh): MMSE Wiener > ZF in MI
+    # 4B. Imperfect CSI (sigma_e^2 = 0.08, 16-QAM Rayleigh): Exact CSI APP > LMMSE-const > ZF in MI
     h_obs = gui.aplicar_error_csi(h, 4, tf.constant(0.08, tf.float32))
     x_zf_i, no_zf_i = gui.zf(y, h_obs, no)
     x_mmse_i, no_mmse_i = gui.mmse(y, h_obs, no, csi_err_var=tf.constant(0.08, tf.float32))
+    h_lmmse_i, sigma_tilde_i = gui._estimate_lmmse_channel(h_obs, tf.constant(0.08, tf.float32))
+    llr_app_csi = gui.demap_imperfect_csi_app(
+        y, h_lmmse_i, cb["constellation_points"], cb["bit_masks_1"], cb["bit_masks_0"], no, sigma_tilde_i
+    ).numpy()
     b_np = b.numpy()
     mi_zf = _empirical_mi_from_llrs(b_np, np.clip(cb["demapeador"](x_zf_i, no_zf_i).numpy(), -500, 500))
     mi_mmse = _empirical_mi_from_llrs(b_np, np.clip(cb["demapeador"](x_mmse_i, no_mmse_i).numpy(), -500, 500))
-    assert mi_mmse > mi_zf, f"Expected MMSE MI ({mi_mmse:.4f}) > ZF MI ({mi_zf:.4f}) under imperfect CSI"
-    print(f"  [PASS] Imperfect CSI (sigma_e^2=0.08, 16-QAM): MMSE MI={mi_mmse:.4f} > ZF MI={mi_zf:.4f}.", flush=True)
+    mi_app_csi = _empirical_mi_from_llrs(b_np, np.clip(llr_app_csi, -500, 500))
+    assert mi_app_csi > mi_mmse > mi_zf, (
+        f"Expected Exact CSI APP MI ({mi_app_csi:.4f}) > LMMSE-const MI ({mi_mmse:.4f}) > ZF MI ({mi_zf:.4f})"
+    )
+    print(
+        f"  [PASS] Imperfect CSI (sigma_e^2=0.08, 16-QAM): Exact APP MI={mi_app_csi:.4f} > "
+        f"LMMSE-const MI={mi_mmse:.4f} > ZF MI={mi_zf:.4f}.",
+        flush=True,
+    )
 
-    # 4C. Impulsive channel: Mixture APP demapper > Mismatched Gaussian demapper
+    # 4C. Lognormal + imperfect CSI (sigma_e^2 = 0.08, QPSK): real affine LMMSE > circular LMMSE
+    p_ln = dict(p_base, canal="lognormal", bitsxsimb=2, sigma_db=6.0, csi_err_var=0.08)
+    cb_ln = gui.build_common_blocks(p_ln)
+    b_ln = cb_ln["datos"]([512, 256])
+    x_ln = cb_ln["mapeador"](b_ln)
+    y_ln, h_ln, no_ln = gui.canalLognormal(4, 6.0, tf.constant(14.0, tf.float32), 2, 0.5, x_ln)
+    h_ln_obs = gui.aplicar_error_csi(h_ln, 4, tf.constant(0.08, tf.float32))
+    h_aff, _ = gui._estimate_lmmse_channel(
+        h_ln_obs, tf.constant(0.08, tf.float32), is_lognormal=True, sigma_db=tf.constant(6.0, tf.float32)
+    )
+    h_circ, _ = gui._estimate_lmmse_channel(h_ln_obs, tf.constant(0.08, tf.float32), is_lognormal=False)
+    assert float(tf.reduce_max(tf.abs(tf.math.imag(h_aff))).numpy()) == 0.0, "Lognormal affine LMMSE must be purely real"
+    mse_aff = float(tf.reduce_mean(tf.math.square(tf.abs(h_aff - h_ln))).numpy())
+    mse_circ = float(tf.reduce_mean(tf.math.square(tf.abs(h_circ - h_ln))).numpy())
+    x_aff, no_aff = gui.mmse(
+        y_ln, h_ln_obs, no_ln, csi_err_var=tf.constant(0.08, tf.float32),
+        is_lognormal=True, sigma_db=tf.constant(6.0, tf.float32), is_real_mod=False,
+    )
+    x_circ, no_circ = gui.mmse(y_ln, h_ln_obs, no_ln, csi_err_var=tf.constant(0.08, tf.float32), is_lognormal=False)
+    mi_aff = _empirical_mi_from_llrs(b_ln.numpy(), np.clip(cb_ln["demapeador"](x_aff, no_aff).numpy(), -500, 500))
+    mi_circ = _empirical_mi_from_llrs(b_ln.numpy(), np.clip(cb_ln["demapeador"](x_circ, no_circ).numpy(), -500, 500))
+    assert mse_aff < 0.55 * mse_circ and mi_aff > mi_circ, (
+        f"Lognormal affine LMMSE failed to beat circular LMMSE: mse {mse_aff:.4f} vs {mse_circ:.4f}, "
+        f"MI {mi_aff:.4f} vs {mi_circ:.4f}"
+    )
+    print(
+        f"  [PASS] Lognormal CSI (sigma_e^2=0.08, QPSK): affine LMMSE MSE={mse_aff:.4f} (< {mse_circ:.4f}), "
+        f"MI={mi_aff:.4f} > circular MI={mi_circ:.4f}.",
+        flush=True,
+    )
+
+    # 4D. Impulsive channel: Mixture APP demapper > Mismatched Gaussian demapper
     p_imp = dict(p_base, canal="impulsive", ecualizador="no_eq", bitsxsimb=2)
     cb_imp = gui.build_common_blocks(p_imp)
     b_imp = cb_imp["datos"]([512, 256])
