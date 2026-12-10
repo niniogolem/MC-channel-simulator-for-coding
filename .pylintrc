@@ -1,0 +1,49 @@
+[MAIN]
+# Treat repository root as a source root so tests/*.py resolve top-level modules
+# without needing runtime sys.path.insert(...) execution.
+source-roots = .
+extension-pkg-allow-list = PyQt6,numpy,scipy
+jobs = 0
+
+[TYPECHECK]
+# Dynamically constructed or compiled scientific / GUI packages
+ignored-modules =
+    tensorflow,
+    sionna,
+    numba,
+    scipy.stats
+generated-members =
+    numpy.*,
+    tf.*,
+    tensorflow.*,
+    sionna.*,
+    PyQt6.*,
+    *.numpy
+
+[MESSAGES CONTROL]
+# Suppress false positives and noisy style rules for TensorFlow/XLA, Numba, and PyQt6 code
+# while keeping real error checks (undefined-variable, syntax-error, used-before-assignment, etc.).
+disable =
+    wrong-import-position,
+    protected-access,
+    not-callable,
+    unpacking-non-sequence,
+    no-value-for-parameter,
+    too-many-locals,
+    too-many-arguments,
+    too-many-positional-arguments,
+    too-many-branches,
+    too-many-statements,
+    too-many-instance-attributes,
+    too-many-public-methods,
+    too-many-lines,
+    too-many-nested-blocks,
+    too-few-public-methods,
+    duplicate-code,
+    invalid-name,
+    line-too-long,
+    missing-function-docstring,
+    missing-class-docstring,
+    broad-exception-caught,
+    import-outside-toplevel,
+    unnecessary-lambda
