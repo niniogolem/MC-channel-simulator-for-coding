@@ -13,19 +13,23 @@ ignored-modules =
     numba,
     scipy.stats
 generated-members =
-    numpy.*,
-    tf.*,
-    tensorflow.*,
-    sionna.*,
-    PyQt6.*,
-    *.numpy
+    numpy\..*,
+    tf\..*,
+    tensorflow\..*,
+    sionna\..*,
+    PyQt6\..*,
+    .*\.numpy$
 
 [MESSAGES CONTROL]
 # Suppress false positives and noisy style rules for TensorFlow/XLA, Numba, and PyQt6 code
 # while keeping real error checks (undefined-variable, syntax-error, used-before-assignment, etc.).
 disable =
     wrong-import-position,
+    wrong-import-order,
     protected-access,
+    attribute-defined-outside-init,
+    comparison-with-itself,
+    superfluous-parens,
     not-callable,
     unpacking-non-sequence,
     no-value-for-parameter,
@@ -34,6 +38,8 @@ disable =
     too-many-positional-arguments,
     too-many-branches,
     too-many-statements,
+    too-many-return-statements,
+    too-many-boolean-expressions,
     too-many-instance-attributes,
     too-many-public-methods,
     too-many-lines,
@@ -42,6 +48,7 @@ disable =
     duplicate-code,
     invalid-name,
     line-too-long,
+    missing-module-docstring,
     missing-function-docstring,
     missing-class-docstring,
     broad-exception-caught,

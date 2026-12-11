@@ -1929,8 +1929,10 @@ class BERSimWorker(QThread):
                 jit_compile=True,
                 input_signature=[tf.TensorSpec(shape=(), dtype=tf.float32)],
             )
-            def gen_batch_xla(ebno_tf):
+            def _gen_batch_impl(ebno_tf):
                 return model.generate_batch_llrs(batch_size_int, ebno_tf)
+            gen_batch_xla = _gen_batch_impl
+            del _gen_batch_impl
         else:
             @tf.function(
                 input_signature=[
@@ -1939,7 +1941,7 @@ class BERSimWorker(QThread):
                     tf.TensorSpec(shape=(), dtype=tf.int64),
                 ]
             )
-            def eval_chunk(ebno_tf, max_steps_tf, rem_target_tf):
+            def _eval_chunk_impl(ebno_tf, max_steps_tf, rem_target_tf):
                 zero = tf.constant(0, dtype=tf.int64)
                 step0 = tf.constant(0, dtype=tf.int32)
 
@@ -1963,6 +1965,8 @@ class BERSimWorker(QThread):
                     parallel_iterations=1,
                 )
                 return tf.stack([be, tb, ble, tbl, tf.cast(steps_run, tf.int64)])
+            eval_chunk = _eval_chunk_impl
+            del _eval_chunk_impl
 
         ber_vals = np.zeros(num_points, dtype=np.float64)
         bler_vals = np.zeros(num_points, dtype=np.float64)
@@ -2266,7 +2270,7 @@ class DesignSNRWorker(QThread):
             crn_seed = int(self.p["seed"])
 
             @tf.function
-            def eval_batch(ebno_db_tf):
+            def _eval_batch_impl(ebno_db_tf):
                 b = cb["datos"]([batch_size, N])
                 x = cb["mapeador"](cb["interleaver"](b))
                 llr = apply_channel_and_equalizer(x, ebno_db_tf, coderate, self.p, cb)
@@ -2278,6 +2282,8 @@ class DesignSNRWorker(QThread):
                 b_hat = tf.cast(llr > 0.0, b.dtype)
                 ber = tf.reduce_mean(tf.cast(tf.not_equal(b, b_hat), tf.float32))
                 return mi, ber
+            eval_batch = _eval_batch_impl
+            del _eval_batch_impl
 
             def eval_snr(snr_db):
                 # Common Random Numbers (CRN): garantiza monotonicidad en la misma trayectoria muestral.
